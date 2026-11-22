@@ -113,7 +113,7 @@ class MLPHead(nn.Module):
             coords: VoxelCoords,
             knn_idx: VoxelKNN,
     ) -> VoxelLogWeights:
-        """Computes the log reconstruction weights of the fitting, floored at 1e-12.
+        """Computes the log reconstruction weights of the fitting.
 
         Args:
             x (GaussianFeatureTensor): Node features of one graph, the first 6 are the Cholesky values.
@@ -133,7 +133,4 @@ class MLPHead(nn.Module):
             diff = coords.float().unsqueeze(1) - pos.float()[knn_idx]
             d2 = torch.einsum("nki,nkij,nkj->nk", diff, precision[knn_idx], diff)
 
-            w = torch.exp(-0.5 * d2)
-            w = w / (w.sum(dim=1, keepdim=True) + 1e-6)
-
-            return w.clamp(min=1e-12).log()
+            return F.log_softmax(-0.5 * d2, dim=1)
