@@ -4,16 +4,120 @@ PyKeOps, PyTorch3D, cuML) sharing a build()/query() interface, used to find the 
 Gaussians to each queried coordinate when evaluating a GaussianIntensityField.
 """
 
-import os
-import sys
-from typing import Callable, Literal, Union, Optional
+from collections.abc import Callable
+from typing import Literal, Optional
 
-import torch
+import faiss
+
 # from pytorch3d.ops import knn_points
 # import cuml
 # from cuml.neighbors import NearestNeighbors
 import faiss.contrib.torch_utils  # Allows FAISS to read PyTorch GPU tensors with zero-copy
-import faiss
+import torch
+
+from config.types import (
+    ControlPointCandidates,
+    GridShape,
+    GridVector,
+    MuTensor,
+    PrecisionTensor,
+    VoxelCoords,
+    VoxelKNN,
+)
+
+
+@torch.no_grad()
+def query_control_points(
+    query_coords: VoxelCoords,
+    candidates: ControlPointCandidates,
+    target_points: MuTensor,
+    range_min: GridVector,
+    spacing: GridVector,
+    grid_shape: GridShape,
+    k: int,
+    precisions: PrecisionTensor | None = None,
+    batch_size: int = 1_000_000,
+) -> VoxelKNN:
+    """
+    Snaps the queries to their nearest control point and reranks its cached candidates.
+    Works without a FAISS index, so cached candidates can be expanded later.
+
+    Args:
+        query_coords (VoxelCoords): Coordinates to find neighbors for.
+        candidates (ControlPointCandidates): Cached candidate indices per control point.
+        target_points (MuTensor): The Gaussian centers the candidates index into.
+        range_min (GridVector): Coordinates of the first control point.
+        spacing (GridVector): Distance between control points along each axis.
+        grid_shape (GridShape): Number of control points along each axis.
+        k (int): Number of nearest neighbors to return.
+        precisions (PrecisionTensor | None): Precision matrices for mahalanobis, None for l2.
+        batch_size (int): Number of queries to process simultaneously.
+
+    Returns:
+        VoxelKNN: Indices of the k nearest neighbors.
+    """
+    device = candidates.device
+    range_min = range_min.to(device)
+    spacing = spacing.to(device)
+    grid_shape = grid_shape.to(device)
+    max_bounds = grid_shape - 1
+    strides = torch.tensor(
+        [grid_shape[i + 1 :].prod() for i in range(grid_shape.numel())],
+        dtype=torch.long,
+        device=device,
+    )
+
+    if precisions is not None:
+        batch_size //= 4  # eyeballed, account for larger tensors for mahalanobis, so it doesn't distort the VRAM measurements
+
+    M = query_coords.shape[0]
+
+    # Pre-allocate exact output shape
+    all_indices = torch.empty((M, k), dtype=torch.int64, device=device)
+
+    for i in range(0, M, batch_size):
+        end_idx = min(i + batch_size, M)
+        batch_coords = query_coords[i:end_idx].to(device, torch.float32).contiguous()
+
+        # 1. Quantize
+        grid_idx = torch.round((batch_coords - range_min) / spacing).to(torch.long)
+
+        # 2. Clamp
+        grid_idx = torch.clamp(torch.clamp(grid_idx, min=0), max=max_bounds)
+
+        # 3. Flatten to 1D index
+        linear_idx = (grid_idx * strides).sum(dim=1)
+
+        # 4. Fetch the search_k candidates
+        retrieved_indices = candidates[linear_idx].to(torch.int64)
+
+        # 5. Fast path: attach directly if no reranking is needed
+        if retrieved_indices.shape[1] == k:
+            all_indices[i:end_idx] = retrieved_indices
+            continue
+
+        # Compute exact squared distances from query coords to their localized candidates
+        difference = batch_coords.unsqueeze(1) - target_points[retrieved_indices]
+
+        if precisions is not None:
+            sq_dists = torch.einsum(
+                "nki,nkij,nkj->nk",
+                difference,
+                precisions[retrieved_indices],
+                difference,
+            )
+        else:
+            sq_dists = (difference**2).sum(dim=-1)
+
+        # Find the local indices of the top k closest candidates
+        _, local_top_k_indices = torch.topk(
+            sq_dists, k=k, dim=1, largest=False, sorted=True
+        )
+
+        # Gather the final indices mapping back to the original target_points tensor
+        all_indices[i:end_idx] = torch.gather(retrieved_indices, 1, local_top_k_indices)
+
+    return all_indices
 
 
 class StructuredVoronoiFAISSKNN:
@@ -23,17 +127,17 @@ class StructuredVoronoiFAISSKNN:
     """
 
     def __init__(
-            self,
-            k: int,
-            range_min: Union[float, torch.Tensor],
-            range_max: Union[float, torch.Tensor],
-            spacing: Union[float, torch.Tensor],
-            k_candidates: Optional[int],
-            nlist: int = 256,
-            nprobe: int = 16,
-            dim: Optional[int] = None,
-            device: Optional[str] = None,
-            metric: Literal["l2", "mahalanobis"] = "l2",
+        self,
+        k: int,
+        range_min: float | torch.Tensor,
+        range_max: float | torch.Tensor,
+        spacing: float | torch.Tensor,
+        k_candidates: int | None,
+        nlist: int = 256,
+        nprobe: int = 16,
+        dim: int | None = None,
+        device: str | None = None,
+        metric: Literal["l2", "mahalanobis"] = "l2",
     ):
         """
         Args:
@@ -41,8 +145,12 @@ class StructuredVoronoiFAISSKNN:
             nlist (int): Number of Voronoi cells (clusters) for the FAISS index to train.
             nprobe (int): Number of adjacent Voronoi cells to search during candidate pooling.
         """
-        self.device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
-        if self.device == 'cpu':
+        self.device = (
+            device
+            if device is not None
+            else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        if self.device == "cpu":
             raise ValueError("StructuredGridFAISSKNN requires a CUDA device.")
 
         if metric not in ("l2", "mahalanobis"):
@@ -59,62 +167,92 @@ class StructuredVoronoiFAISSKNN:
         self.metric = metric
 
         # Infer dimensionality
-        tensors = [t for t in (range_min, range_max, spacing) if isinstance(t, torch.Tensor) and t.numel() > 1]
+        tensors = [
+            t
+            for t in (range_min, range_max, spacing)
+            if isinstance(t, torch.Tensor) and t.numel() > 1
+        ]
         if tensors:
             self.D = tensors[0].numel()
         else:
             if dim is None:
-                raise ValueError("Dimensionality 'dim' must be provided if min, max, and spacing are scalars.")
+                raise ValueError(
+                    "Dimensionality 'dim' must be provided if min, max, and spacing are scalars."
+                )
             self.D = dim
 
         self.range_min = self._to_tensor(range_min, self.D, self.device)
         self.range_max = self._to_tensor(range_max, self.D, self.device)
         self.spacing = self._to_tensor(spacing, self.D, self.device)
 
-        self.grid_shape = torch.round((self.range_max - self.range_min) / self.spacing).to(torch.long) + 1
+        self.grid_shape = (
+            torch.round((self.range_max - self.range_min) / self.spacing).to(torch.long)
+            + 1
+        )
 
         self.strides = torch.tensor(
-            [self.grid_shape[i + 1:].prod() if i + 1 < self.D else 1 for i in range(self.D)],
+            [
+                self.grid_shape[i + 1 :].prod() if i + 1 < self.D else 1
+                for i in range(self.D)
+            ],
             dtype=torch.long,
-            device=self.device
+            device=self.device,
         )
 
         # Precompute the control points coordinates (G, D) tensor once during initialization
         axes = [
-            torch.arange(self.grid_shape[i], device=self.device, dtype=torch.float32) * self.spacing[i] +
-            self.range_min[i]
+            torch.arange(self.grid_shape[i], device=self.device, dtype=torch.float32)
+            * self.spacing[i]
+            + self.range_min[i]
             for i in range(self.D)
         ]
-        self.control_points = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).view(-1, self.D).contiguous()
+        self.control_points = (
+            torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+            .view(-1, self.D)
+            .contiguous()
+        )
 
-        self.cached_knn_indices: Optional[torch.Tensor] = None
-        self.target_points: Optional[torch.Tensor] = None
+        self.cached_knn_indices: torch.Tensor | None = None
+        self.target_points: torch.Tensor | None = None
         self.precisions: torch.Tensor | None = None
 
         # --- FAISS GPU Initialization ---
         self.res = faiss.StandardGpuResources()
         # Initialize IVFFlat on GPU (METRIC_L2 computes squared Euclidean distance)
-        self.faiss_index = faiss.GpuIndexIVFFlat(self.res, self.D, nlist, faiss.METRIC_L2)
+        self.faiss_index = faiss.GpuIndexIVFFlat(
+            self.res, self.D, nlist, faiss.METRIC_L2
+        )
         self.faiss_index.nprobe = nprobe
         self.is_trained = False
 
-    def _to_tensor(self, val: Union[float, torch.Tensor], dim: int, device: str) -> torch.Tensor:
+    def _to_tensor(
+        self, val: float | torch.Tensor, dim: int, device: str
+    ) -> torch.Tensor:
         """Helper method to convert scalars or tensors into a standard (D,) tensor."""
         if isinstance(val, (float, int)):
             return torch.full((dim,), float(val), dtype=torch.float32, device=device)
         elif isinstance(val, torch.Tensor):
             val = val.to(device).contiguous()
             if val.numel() == 1:
-                return torch.full((dim,), float(val.item()), dtype=torch.float32, device=device)
+                return torch.full(
+                    (dim,), float(val.item()), dtype=torch.float32, device=device
+                )
             elif val.numel() == dim:
                 return val.view(dim).to(torch.float32)
             else:
-                raise ValueError(f"Tensor shape mismatch. Expected {dim} elements, got {val.numel()}")
+                raise ValueError(
+                    f"Tensor shape mismatch. Expected {dim} elements, got {val.numel()}"
+                )
         else:
             raise TypeError("Input must be a float or torch.Tensor")
 
     @torch.no_grad()
-    def build(self, target_points: torch.Tensor, *args, precisions: Callable[[], torch.Tensor] | None = None) -> None:
+    def build(
+        self,
+        target_points: torch.Tensor,
+        *args,
+        precisions: Callable[[], torch.Tensor] | None = None,
+    ) -> None:
         """
         Populates the control points' candidate pools using FAISS GPU clustering.
         """
@@ -137,7 +275,9 @@ class StructuredVoronoiFAISSKNN:
         k_search = self.k_candidates if self.k_candidates is not None else self.k
 
         # faiss.contrib.torch_utils intercepts this and returns PyTorch tensors
-        _, self.cached_knn_indices = self.faiss_index.search(self.control_points, k=k_search)
+        _, self.cached_knn_indices = self.faiss_index.search(
+            self.control_points, k=k_search
+        )
 
         # Sync CUDA streams to ensure FAISS finishes writing before PyTorch proceeds
         torch.cuda.synchronize(self.device)
@@ -149,16 +289,21 @@ class StructuredVoronoiFAISSKNN:
             if precisions is None:
                 raise ValueError("metric mahalanobis requires precision matrices")
 
-            self.precisions = precisions().detach().to(self.device, dtype=torch.float32).contiguous()
+            self.precisions = (
+                precisions().detach().to(self.device, dtype=torch.float32).contiguous()
+            )
 
-    def _distances(self, query_coordinates: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
+    def _distances(
+        self, query_coordinates: torch.Tensor, candidates: torch.Tensor
+    ) -> torch.Tensor:
         difference = query_coordinates.unsqueeze(1) - self.target_points[candidates]
 
         if self.metric == "mahalanobis":
-            return torch.einsum("nki,nkij,nkj->nk", difference, self.precisions[candidates], difference)
+            return torch.einsum(
+                "nki,nkij,nkj->nk", difference, self.precisions[candidates], difference
+            )
 
-        return (difference ** 2).sum(dim=-1)
-
+        return (difference**2).sum(dim=-1)
 
     @torch.no_grad()
     def query(self, query_coords: torch.Tensor, *args) -> torch.Tensor:
@@ -172,7 +317,9 @@ class StructuredVoronoiFAISSKNN:
         query_coords = query_coords.to(self.device)
 
         # 1. Quantize
-        grid_idx = torch.round((query_coords - self.range_min) / self.spacing).to(torch.long)
+        grid_idx = torch.round((query_coords - self.range_min) / self.spacing).to(
+            torch.long
+        )
 
         # 2. Clamp
         max_bounds = self.grid_shape - 1
@@ -192,7 +339,9 @@ class StructuredVoronoiFAISSKNN:
         sq_dists = self._distances(query_coords, retrieved_indices)
 
         # Find the local indices of the top k closest candidates
-        _, local_top_k_indices = torch.topk(sq_dists, k=self.k, dim=1, largest=False, sorted=True)
+        _, local_top_k_indices = torch.topk(
+            sq_dists, k=self.k, dim=1, largest=False, sorted=True
+        )
 
         # Gather the final indices mapping back to the original target_points tensor
         final_indices = torch.gather(retrieved_indices, 1, local_top_k_indices)
@@ -200,7 +349,9 @@ class StructuredVoronoiFAISSKNN:
         return final_indices
 
     @torch.no_grad()
-    def query_via_chunks(self, query_coords: torch.Tensor, batch_size: int = 1_000_000) -> torch.Tensor:
+    def query_via_chunks(
+        self, query_coords: torch.Tensor, batch_size: int = 1_000_000
+    ) -> torch.Tensor:
         """
         Queries massive coordinate tensors in batches to prevent VRAM exhaustion
         during intermediate distance calculation and candidate reranking.
@@ -217,54 +368,17 @@ class StructuredVoronoiFAISSKNN:
         if self.cached_knn_indices is None or self.target_points is None:
             raise RuntimeError("You must call .build(target_points) before querying.")
 
-        if batch_size is not None and self.metric == "mahalanobis":
-            batch_size //= 4  # eyeballed, account for larger tensors for mahalanobis, so it doesn't distort the VRAM measurements
-
-        query_coords = query_coords.to(self.device)
-        if query_coords.dtype != torch.float32:
-            query_coords = query_coords.to(torch.float32)
-
-        M = query_coords.shape[0]
-
-        # Pre-allocate exact output shape
-        all_indices = torch.empty((M, self.k), dtype=torch.int64, device=self.device)
-
-        # Cache max bounds to avoid repeated computations inside the loop
-        max_bounds = self.grid_shape - 1
-
-        for i in range(0, M, batch_size):
-            end_idx = min(i + batch_size, M)
-            batch_coords = query_coords[i:end_idx].contiguous()
-
-            # 1. Quantize
-            grid_idx = torch.round((batch_coords - self.range_min) / self.spacing).to(torch.long)
-
-            # 2. Clamp
-            grid_idx = torch.clamp(torch.clamp(grid_idx, min=0), max=max_bounds)
-
-            # 3. Flatten to 1D index
-            linear_idx = (grid_idx * self.strides).sum(dim=1)
-
-            # 4. Fetch the search_k candidates
-            retrieved_indices = self.cached_knn_indices[linear_idx]
-
-            # 5. Fast path: attach directly if no reranking is needed
-            if self.k_candidates is None:
-                all_indices[i:end_idx] = retrieved_indices
-                continue
-
-            # Compute exact squared distances from query coords to their localized candidates
-            sq_dists = self._distances(batch_coords, retrieved_indices)
-
-            # Find the local indices of the top k closest candidates
-            _, local_top_k_indices = torch.topk(sq_dists, k=self.k, dim=1, largest=False, sorted=True)
-
-            # Gather the final indices mapping back to the original target_points tensor
-            final_indices = torch.gather(retrieved_indices, 1, local_top_k_indices)
-
-            all_indices[i:end_idx] = final_indices
-
-        return all_indices
+        return query_control_points(
+            query_coords,
+            self.cached_knn_indices,
+            self.target_points,
+            self.range_min,
+            self.spacing,
+            self.grid_shape,
+            self.k,
+            precisions=self.precisions if self.metric == "mahalanobis" else None,
+            batch_size=batch_size,
+        )
 
 
 class VoronoiFAISSKNN:
@@ -275,13 +389,13 @@ class VoronoiFAISSKNN:
     """
 
     def __init__(
-            self,
-            k: int,
-            dim: int = 3,
-            nlist: int = 2048,
-            nprobe: int = 64,
-            device: Optional[Union[str, torch.device]] = None,
-            **kwargs,
+        self,
+        k: int,
+        dim: int = 3,
+        nlist: int = 2048,
+        nprobe: int = 64,
+        device: str | torch.device | None = None,
+        **kwargs,
     ):
         """
         Args:
@@ -297,23 +411,27 @@ class VoronoiFAISSKNN:
         self.nprobe = nprobe
 
         if device is None:
-            self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
 
-        if self.device.type != 'cuda':
-            raise ValueError("DirectFAISSKNN requires a CUDA device for GPU acceleration.")
+        if self.device.type != "cuda":
+            raise ValueError(
+                "DirectFAISSKNN requires a CUDA device for GPU acceleration."
+            )
 
         # Initialize FAISS GPU Resources
         self.res = faiss.StandardGpuResources()
 
         # Create the Inverted File Flat (IVFFlat) index on the GPU.
         # METRIC_L2 means squared Euclidean distance.
-        self.index = faiss.GpuIndexIVFFlat(self.res, self.dim, self.nlist, faiss.METRIC_L2)
+        self.index = faiss.GpuIndexIVFFlat(
+            self.res, self.dim, self.nlist, faiss.METRIC_L2
+        )
         self.index.nprobe = self.nprobe
 
         self.is_trained = False
-        self.target_points: Optional[torch.Tensor] = None
+        self.target_points: torch.Tensor | None = None
 
     @torch.no_grad()
     def build(self, target_points: torch.Tensor) -> None:
@@ -360,7 +478,9 @@ class VoronoiFAISSKNN:
         return indices
 
     @torch.no_grad()
-    def query_via_chunks(self, query_coords: torch.Tensor, batch_size: int = 1_000_000) -> torch.Tensor:
+    def query_via_chunks(
+        self, query_coords: torch.Tensor, batch_size: int = 1_000_000
+    ) -> torch.Tensor:
         """
         Queries massive coordinate tensors in batches to prevent VRAM exhaustion
         during FAISS internal result allocation.
@@ -387,6 +507,7 @@ class VoronoiFAISSKNN:
             all_indices[i:end_idx] = batch_indices
 
         return all_indices
+
 
 class FaissKNN:
     """
@@ -443,7 +564,9 @@ class FaissKNN:
         return indices
 
     @torch.no_grad()
-    def query_via_chunks(self, query_coords: torch.Tensor, batch_size: int = 1_000_000) -> torch.Tensor:
+    def query_via_chunks(
+        self, query_coords: torch.Tensor, batch_size: int = 1_000_000
+    ) -> torch.Tensor:
         """
         Queries massive coordinate tensors in batches to prevent VRAM exhaustion
         during FAISS internal result allocation.
@@ -504,6 +627,7 @@ class FaissKNN:
 # pykeops.set_verbose(True)
 # pykeops.clean_pykeops()
 
+
 class StructuredGridKNN:
     """
     A purely structured K-Nearest Neighbors cache with candidate pool reranking.
@@ -512,15 +636,15 @@ class StructuredGridKNN:
     """
 
     def __init__(
-            self,
-            range_min: Union[float, torch.Tensor],
-            range_max: Union[float, torch.Tensor],
-            spacing: Union[float, torch.Tensor],
-            k: int,
-            k_candidates: Optional[int],
-            dim: Optional[int] = None,
-            device: Optional['str'] = None,
-            **kwargs
+        self,
+        range_min: float | torch.Tensor,
+        range_max: float | torch.Tensor,
+        spacing: float | torch.Tensor,
+        k: int,
+        k_candidates: int | None,
+        dim: int | None = None,
+        device: Optional["str"] = None,
+        **kwargs,
     ):
         """
         Initializes the coordinate system constraints and grid logic.
@@ -542,43 +666,65 @@ class StructuredGridKNN:
             device (torch.device): The device to store the cache on.
         """
 
-        self.device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = (
+            device
+            if device is not None
+            else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
         self.k = k
         if k_candidates is not None:
             if k_candidates < k:
-                raise ValueError(f"search_k ({k_candidates}) must be greater than or equal to k ({k}).")
+                raise ValueError(
+                    f"search_k ({k_candidates}) must be greater than or equal to k ({k})."
+                )
             elif k_candidates == k:
                 k_candidates = None
         self.k_candidates = k_candidates
 
         # Infer dimensionality if not explicitly provided
-        tensors = [t for t in (range_min, range_max, spacing) if isinstance(t, torch.Tensor) and t.numel() > 1]
+        tensors = [
+            t
+            for t in (range_min, range_max, spacing)
+            if isinstance(t, torch.Tensor) and t.numel() > 1
+        ]
         if tensors:
             inferred_dim = tensors[0].numel()
             if dim is not None and dim != inferred_dim:
-                raise ValueError(f"Explicit dim {dim} contradicts inferred tensor dim {inferred_dim}.")
+                raise ValueError(
+                    f"Explicit dim {dim} contradicts inferred tensor dim {inferred_dim}."
+                )
             self.D = inferred_dim
         else:
             if dim is None:
-                raise ValueError("Dimensionality 'dim' must be provided if min, max, and spacing are all scalars.")
+                raise ValueError(
+                    "Dimensionality 'dim' must be provided if min, max, and spacing are all scalars."
+                )
             self.D = dim
 
         self.range_min = self._to_tensor(range_min, self.D, self.device)
         self.range_max = self._to_tensor(range_max, self.D, self.device)
         self.spacing = self._to_tensor(spacing, self.D, self.device)
 
-        self.grid_shape = torch.round((self.range_max - self.range_min) / self.spacing).to(torch.long) + 1
-
-        self.strides = torch.tensor(
-            [self.grid_shape[i + 1:].prod() if i + 1 < self.D else 1 for i in range(self.D)],
-            dtype=torch.long,
-            device=self.device
+        self.grid_shape = (
+            torch.round((self.range_max - self.range_min) / self.spacing).to(torch.long)
+            + 1
         )
 
-        self.cached_knn_indices: Optional[torch.Tensor] = None
-        self.target_points: Optional[torch.Tensor] = None
+        self.strides = torch.tensor(
+            [
+                self.grid_shape[i + 1 :].prod() if i + 1 < self.D else 1
+                for i in range(self.D)
+            ],
+            dtype=torch.long,
+            device=self.device,
+        )
 
-    def _to_tensor(self, val: Union[float, torch.Tensor], dim: int, device: torch.device) -> torch.Tensor:
+        self.cached_knn_indices: torch.Tensor | None = None
+        self.target_points: torch.Tensor | None = None
+
+    def _to_tensor(
+        self, val: float | torch.Tensor, dim: int, device: torch.device
+    ) -> torch.Tensor:
         """
         Helper method to convert scalars or tensors into a standard (D,) tensor.
         """
@@ -587,11 +733,15 @@ class StructuredGridKNN:
         elif isinstance(val, torch.Tensor):
             val = val.to(device).contiguous()
             if val.numel() == 1:
-                return torch.full((dim,), float(val.item()), dtype=torch.float32, device=device)
+                return torch.full(
+                    (dim,), float(val.item()), dtype=torch.float32, device=device
+                )
             elif val.numel() == dim:
                 return val.view(dim).to(torch.float32)
             else:
-                raise ValueError(f"Tensor shape mismatch. Expected {dim} elements, got {val.numel()}")
+                raise ValueError(
+                    f"Tensor shape mismatch. Expected {dim} elements, got {val.numel()}"
+                )
         else:
             raise TypeError("Input must be a float or torch.Tensor")
 
@@ -607,11 +757,14 @@ class StructuredGridKNN:
         self.target_points = target_points.to(self.device).contiguous()
 
         axes = [
-            torch.arange(self.grid_shape[i], device=self.device) * self.spacing[i] + self.range_min[i]
+            torch.arange(self.grid_shape[i], device=self.device) * self.spacing[i]
+            + self.range_min[i]
             for i in range(self.D)
         ]
 
-        control_points = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).view(-1, self.D)
+        control_points = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).view(
+            -1, self.D
+        )
 
         c_i = LazyTensor(control_points.unsqueeze(1))
         t_j = LazyTensor(self.target_points.unsqueeze(0))
@@ -645,7 +798,9 @@ class StructuredGridKNN:
         query_coords = query_coords.to(self.device)
 
         # 1. Quantize
-        grid_idx = torch.round((query_coords - self.range_min) / self.spacing).to(torch.long)
+        grid_idx = torch.round((query_coords - self.range_min) / self.spacing).to(
+            torch.long
+        )
 
         # 2. Clamp using split calls for safety across PyTorch versions
         max_bounds = self.grid_shape - 1
@@ -673,7 +828,9 @@ class StructuredGridKNN:
 
         # Find the local indices of the top k closest candidates
         # Shape: (M, k)
-        _, local_top_k_indices = torch.topk(sq_dists, k=self.k, dim=1, largest=False, sorted=True)
+        _, local_top_k_indices = torch.topk(
+            sq_dists, k=self.k, dim=1, largest=False, sorted=True
+        )
 
         # Gather the final indices mapping back to the original target_points tensor
         # Shape: (M, k)
@@ -699,7 +856,7 @@ class ExactKeOpsKNN:
         """
         self.k = k
         self.device = device
-        self.target_points: Optional[torch.Tensor] = None
+        self.target_points: torch.Tensor | None = None
 
     def build(self, target_points: torch.Tensor) -> None:
         """
@@ -712,7 +869,9 @@ class ExactKeOpsKNN:
         """
         self.target_points = target_points.to(self.device).contiguous()
 
-    def query(self, query_coords: torch.Tensor, batch_size: int = 1000000) -> torch.Tensor:
+    def query(
+        self, query_coords: torch.Tensor, batch_size: int = 1000000
+    ) -> torch.Tensor:
         """
         Queries the exact K-nearest neighbors for the given coordinates using lazy evaluation.
 
@@ -738,7 +897,7 @@ class ExactKeOpsKNN:
         y_j = LazyTensor(self.target_points.unsqueeze(0))
 
         for i in range(0, M, batch_size):
-            batch_coords = query_coords[i:i + batch_size]
+            batch_coords = query_coords[i : i + batch_size]
 
             # x_i represents the query points (batch_size, 1, dim)
             x_i = LazyTensor(batch_coords.unsqueeze(1))
@@ -750,15 +909,13 @@ class ExactKeOpsKNN:
             # KeOps executes the reduction (argKmin) block by block on the GPU
             batch_indices = D_ij.argKmin(K=self.k, dim=1)
 
-            all_indices[i:i + batch_size] = batch_indices
+            all_indices[i : i + batch_size] = batch_indices
 
         return all_indices
 
 
-
 class Pytorch3DKNN:
-    """
-    """
+    """ """
 
     def __init__(self, k: int, dim: int, device: torch.device):
         """
@@ -771,7 +928,7 @@ class Pytorch3DKNN:
         self.k = k
         self.dim = dim
         self.device = device
-        self.target_points: Optional[torch.Tensor] = None
+        self.target_points: torch.Tensor | None = None
 
     @torch.no_grad()
     def build(self, target_points: torch.Tensor) -> None:
@@ -801,13 +958,13 @@ class Pytorch3DKNN:
         # centers: (1, N, 3)
         # It dynamically handles the spatial structure in heavily optimized C++/CUDA
         _, indices, _ = knn_points(
-            query_coords.unsqueeze(0),
-            self.target_points.unsqueeze(0),
-            K=self.k
+            query_coords.unsqueeze(0), self.target_points.unsqueeze(0), K=self.k
         )
         return indices.squeeze(0)
 
-    def query_via_chunks(self, query_coords: torch.Tensor, batch_size: int = 500_000) -> torch.Tensor:
+    def query_via_chunks(
+        self, query_coords: torch.Tensor, batch_size: int = 500_000
+    ) -> torch.Tensor:
         """
         Queries the nearest neighbors for the given coordinates in chunks to prevent OOM.
 
@@ -833,17 +990,15 @@ class Pytorch3DKNN:
         targets_batched = self.target_points.unsqueeze(0)
 
         for i in range(0, M, batch_size):
-            batch_coords = query_coords[i:i + batch_size]
+            batch_coords = query_coords[i : i + batch_size]
 
             # batch_coords_batched: (1, batch_size, dim)
             _, batch_indices, _ = knn_points(
-                batch_coords.unsqueeze(0),
-                targets_batched,
-                K=self.k
+                batch_coords.unsqueeze(0), targets_batched, K=self.k
             )
 
             # Remove the batch dimension from the output: (batch_size, k)
-            all_indices[i:i + batch_size] = batch_indices.squeeze(0)
+            all_indices[i : i + batch_size] = batch_indices.squeeze(0)
 
         return all_indices
 
@@ -865,7 +1020,7 @@ class CuML3DKNN:
         self.k = k
         self.dim = dim
         self.device = device
-        self.index: Optional[NearestNeighbors] = None
+        self.index: NearestNeighbors | None = None
 
     @torch.no_grad()
     def build(self, target_points: torch.Tensor) -> None:
@@ -889,10 +1044,7 @@ class CuML3DKNN:
         # output_type='cupy' ensures cuML returns CuPy arrays instead of NumPy arrays,
         # preventing the GPU from transferring data back to host CPU RAM.
         self.index = NearestNeighbors(
-            n_neighbors=self.k,
-            algorithm='rbc',
-            metric='euclidean',
-            output_type='cupy'
+            n_neighbors=self.k, algorithm="rbc", metric="euclidean", output_type="cupy"
         )
 
         # This actively builds the index on the GPU
@@ -927,7 +1079,9 @@ class CuML3DKNN:
         return indices_pt
 
     @torch.no_grad()
-    def query_via_chunks(self, query_coords: torch.Tensor, batch_size: int = 500_000) -> torch.Tensor:
+    def query_via_chunks(
+        self, query_coords: torch.Tensor, batch_size: int = 500_000
+    ) -> torch.Tensor:
         """
         Queries the nearest neighbors for the given coordinates in chunks to prevent
         VRAM exhaustion during the intermediate distance matrix allocations.
@@ -964,6 +1118,8 @@ class CuML3DKNN:
             _, batch_indices_cp = self.index.kneighbors(batch_coords)
 
             # Zero-copy assignment back into the PyTorch result tensor
-            all_indices[i:end_idx] = torch.as_tensor(batch_indices_cp, device=self.device)
+            all_indices[i:end_idx] = torch.as_tensor(
+                batch_indices_cp, device=self.device
+            )
 
         return all_indices
