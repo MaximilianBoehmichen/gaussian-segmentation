@@ -63,3 +63,31 @@ class TrainingConfig(MetaConfig):
     k_candidates: int = 256
     nprobe: int = 16
     seed: int = 848577  # Repetition r uses seed + r
+
+
+@dataclass
+class SegmentationConfig:
+    """The training config for the segmentation model."""
+
+    data_path: Path  # Output directory of train_gaussians.py
+    epochs: int = 50
+    batch_size: int = 8
+    num_workers: int = 8
+    seed: int = 848577
+    fit_epoch: int = 1000  # Saved snapshot of the Gaussian fitting
+    repetitions: int = 10  # Fits per subject for train and test, val uses 1
+    k_graph: int = 16
+    voxel_fraction: float = 0.1  # Fraction of voxels per sample and training step
+    cache: bool = False
+    hidden_dim: int = 128
+    latent_dim: int = 32
+    layers: int = 6
+    heads: int = 4
+    dropout: float = 0.0
+    attention_dropout: float = 0.0
+    head_hidden_dim: int = 128
+    head_layers: int = 2
+    num_classes: int = 5
+    wandb_project: str = "gaussian-segmentation"
+    wandb_entity: str | None = None
+    wandb_mode: Literal["online", "offline", "disabled"] = "online"

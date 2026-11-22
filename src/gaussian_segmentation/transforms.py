@@ -4,6 +4,41 @@ from torch_geometric.transforms import BaseTransform
 from torch_geometric.utils import coalesce
 
 
+class AddPosToX(BaseTransform):
+    """Appends the raw voxel positions to the node features."""
+
+    def forward(self, data: Data) -> Data:
+        """Adds the positions to data.x.
+
+        Args:
+            data (Data): The graph.
+
+        Returns:
+            The graph with 3 additional node features.
+        """
+        data.x = torch.cat([data.x, data.pos], dim=-1)
+
+        return data
+
+
+class AddEdgeLength(BaseTransform):
+    """Appends the length of the relative edge position to the edge features."""
+
+    def forward(self, data: Data) -> Data:
+        """Adds the edge lengths to data.edge_attr.
+
+        Args:
+            data (Data): The graph with edge_attr = pos[src] - pos[dst].
+
+        Returns:
+            The graph with 1 additional edge feature.
+        """
+        length = data.edge_attr.norm(dim=-1, keepdim=True)
+        data.edge_attr = torch.cat([data.edge_attr, length], dim=-1)
+
+        return data
+
+
 class ToBidirectional(BaseTransform):
     """Adds the reverse of every edge and removes duplicates."""
 

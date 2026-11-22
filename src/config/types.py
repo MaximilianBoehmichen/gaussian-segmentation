@@ -13,6 +13,8 @@ type OasisVolumeTensor = Float64[torch.Tensor, "LR SI AP"]
 type OasisLabelBatch = UInt8[OasisLabel, "B"]  # noqa: F821
 type OasisVolumeBatch = Float32[OasisVolume, "B"]  # noqa: F821
 
+type CompressedMask = tuple[bytes, tuple[int, ...]]
+
 type Label = OasisLabel
 type LabelTensor = OasisLabelTensor
 type Volume = OasisVolume
@@ -29,13 +31,33 @@ type PrecisionTensor = Float32[torch.Tensor, "num_gaussians 3 3"]
 type GaussianFeatureTensor = Float32[torch.Tensor, "num_gaussians features"]
 
 type EdgeIndex = Int64[torch.Tensor, "2 num_edges"]
-type EdgeAttrTensor = Float32[torch.Tensor, "num_edges 3"]
+type EdgeAttrTensor = Float32[torch.Tensor, "num_edges edge_dim"]
+
+type NodeLatents = Float[torch.Tensor, "num_nodes latent_dim"]
+type NodeLogProbs = Float[torch.Tensor, "num_nodes num_classes"]
 
 type VoxelCoords = Float32[torch.Tensor, "num_voxels 3"]
+type VoxelCoordsBatch = Float32[torch.Tensor, "B num_voxels 3"]
 type VoxelKNN = Int64[torch.Tensor, "num_voxels k"]
 type VoxelKNNBatch = Int64[VoxelKNN, "B"]  # noqa: F821
+type VoxelLogWeights = Float[torch.Tensor, "num_voxels k"]
+type VoxelLogProbs = Float[torch.Tensor, "num_voxels num_classes"]
+type VoxelLogProbsBatch = Float[torch.Tensor, "B num_voxels num_classes"]
+type VoxelIndicesBatch = Int64[torch.Tensor, "B num_voxels"]
+type VoxelTargets = Int64[torch.Tensor, "num_voxels"]  # noqa: F821
+type LabelBatch = UInt8[torch.Tensor, "B LR SI AP"]
+
+type ConfusionMatrix = Int64[torch.Tensor, "num_classes num_classes"]
+type SampleClassDice = Float[torch.Tensor, "num_samples foreground_classes"]
+type SampleMetric = Float[torch.Tensor, "num_samples"]  # noqa: F821
 
 type ControlPoints = Float32[torch.Tensor, "num_control_points 3"]
 type ControlPointCandidates = Int[torch.Tensor, "num_control_points k_candidates"]
+type ControlPointCandidatesBatch = Int[
+    torch.Tensor, "B num_control_points k_candidates"
+]
 type GridVector = Float32[torch.Tensor, "3"]
+type GridVectorBatch = Float32[torch.Tensor, "B 3"]
 type GridShape = Int64[torch.Tensor, "3"]
+type GridShapeBatch = Int64[torch.Tensor, "B 3"]
+type KBatch = Int64[torch.Tensor, "B"]  # noqa: F821

@@ -1,4 +1,7 @@
+import io
 from collections.abc import Callable
+from multiprocessing import Manager
+from multiprocessing.managers import DictProxy, SyncManager
 from pathlib import Path
 from typing import Annotated, TypedDict
 
@@ -10,11 +13,16 @@ from torch_geometric.data import Data
 
 from config.config import TrainingConfig
 from config.types import (
+    CompressedMask,
     ControlPointCandidates,
+    ControlPointCandidatesBatch,
     ControlPoints,
     EdgeIndex,
     GridShape,
+    GridShapeBatch,
     GridVector,
+    GridVectorBatch,
+    KBatch,
     MuTensor,
     OasisLabel,
     Split,
@@ -23,7 +31,7 @@ from config.types import (
 )
 from gaussian_fitting import knn
 from gaussian_fitting.gaussian_representation import GaussianIntensityField
-from gaussian_fitting.results import decompress_mask, save_atomic
+from gaussian_fitting.results import decompress_mask
 
 # Number of fitted samples per folder of the train_gaussians.py output
 EXPECTED_SAMPLES: dict[str, int] = {"train": 394, "val": 20}
@@ -37,17 +45,28 @@ class ControlGraph(TypedDict):
     k: int
 
 
+class ControlGraphBatch(TypedDict):
+    candidates: ControlPointCandidatesBatch
+    range_min: GridVectorBatch
+    spacing: GridVectorBatch
+    grid_shape: GridShapeBatch
+    k: KBatch
+
+
 class SampleInfo(TypedDict):
     sample_id: str
     repetition: int
     metrics: dict[str, float]
 
 
-class GaussianGraphSample(TypedDict):
+class GaussianGraphFeatures(TypedDict):
     data: Data
-    mask: OasisLabel
     control_graph: ControlGraph
     info: SampleInfo
+
+
+class GaussianGraphSample(GaussianGraphFeatures):
+    mask: OasisLabel
 
 
 def gaussian_knn_graph(mus: MuTensor, k: int) -> EdgeIndex:
@@ -134,14 +153,21 @@ def voxel_coords(
 
 @torch.no_grad()
 def expand_voxel_graph(
-    data: Data, control_graph: ControlGraph, coords: VoxelCoords
+        data: Data,
+        control_graph: ControlGraph,
+        coords: VoxelCoords,
+        batch_size: int = 1_000_000,
 ) -> VoxelKNN:
-    """Voxel -> Gaussian kNN of one sample, identical to the forward pass of the fitting.
+    """Voxel -> Gaussian kNN of one sample, as in the forward pass of the fitting.
+
+    The candidates come from an exact search instead of the IVF search of the fitting,
+    so a few voxels can differ from the fitting's neighbors.
 
     Args:
         data (Data): The unbatched graph, pos must be on the target device.
         control_graph (ControlGraph): The control graph of the same sample.
         coords (VoxelCoords): The voxel coordinates from voxel_coords().
+        batch_size (int): Number of voxels looked up simultaneously.
 
     Returns:
         The Gaussian indices per voxel, local to the data.
@@ -154,6 +180,7 @@ def expand_voxel_graph(
         control_graph["spacing"],
         control_graph["grid_shape"],
         int(control_graph["k"]),
+        batch_size=batch_size,
     )
 
 
@@ -162,12 +189,13 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
 
     root: Path
     transforms: Callable[[Data], Data]
-    cache_dir: Path | None
     epoch: int
     repetitions: int
     k_graph: int
 
     _sample_dirs: list[Path]
+    _manager: SyncManager | None
+    _cache: DictProxy | None
 
     def __init__(
         self,
@@ -175,7 +203,7 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         split: Split,
         *,
         transforms: Callable[[Data], Data] = lambda x: x,
-        cache_dir: Path | str | None = None,
+            cache: bool = False,
         epoch: Annotated[int, Ge(0)] = 1000,
         repetitions: Annotated[int, Gt(0)] = 10,
         k_graph: Annotated[int, Gt(0)] = 16,
@@ -187,9 +215,10 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         Args:
             root (Path): Output directory of train_gaussians.py containing train/ and val/.
             split (Split): "train" and "val" are a seeded split of train/, "test" is val/.
-            transforms (Callable[[Data], Data]): Non-spatial transforms applied to the Data at access,
-                after the cache (e.g. ToBidirectional or encodings of data.x).
-            cache_dir (Path | None): If set, the processed samples are cached there before the transforms.
+            transforms (Callable[[Data], Data]): Non-spatial transforms applied to the Data at access
+                (e.g. ToBidirectional or encodings of data.x).
+            cache (bool): Whether to lazily cache the transformed samples in memory, shared
+                between the DataLoader workers. Masks stay compressed, once per subject.
             epoch (int): Which saved snapshot to use.
             repetitions (int): How many of the saved repetitions to use, len = samples * repetitions.
             k_graph (int): Neighbors per Gaussian in the L2 Gaussian graph.
@@ -198,7 +227,6 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         """
         self.root = Path(root)
         self.transforms = transforms
-        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.epoch = epoch
         self.repetitions = repetitions
         self.k_graph = k_graph
@@ -215,6 +243,17 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
             raise FileNotFoundError(
                 f"{len(missing)} of {len(self)} result files missing, e.g. {missing[0]}"
             )
+
+        self._manager = Manager() if cache else None
+        self._cache = self._manager.dict() if self._manager is not None else None
+
+    def __getstate__(self) -> dict:
+        """Drops the Manager when pickled for a worker, the cache proxy stays usable.
+
+        Returns:
+            The picklable state of the dataset.
+        """
+        return {**self.__dict__, "_manager": None}
 
     def _list_samples(self, folder: str) -> list[Path]:
         """Lists the sample dirs of a folder and enforces their expected number.
@@ -259,25 +298,15 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
 
         return [dirs[i] for i in sorted(chosen)]
 
-    def _cache_path(self, path: Path) -> Path:
-        tag = f"e{self.epoch}_k{self.k_graph}"
-
-        return (
-            self.cache_dir
-            / path.parent.parent.name
-            / path.parent.name
-            / f"{path.stem}_{tag}.pt"
-        )
-
     @torch.no_grad()
-    def _process(self, path: Path) -> GaussianGraphSample:
+    def _process(self, path: Path) -> tuple[GaussianGraphFeatures, CompressedMask]:
         """Loads a result file and computes the Gaussian graph and the control graph.
 
         Args:
             path (Path): Path to the result file.
 
         Returns:
-            The untransformed dataset sample.
+            The untransformed features and the compressed mask of the sample.
         """
         result = torch.load(path, weights_only=False, map_location="cpu")
         config = TrainingConfig(**result["config"])
@@ -320,9 +349,8 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
             "k": config.k,
         }
 
-        return {
+        features: GaussianGraphFeatures = {
             "data": data,
-            "mask": decompress_mask(result["mask"], result["mask_shape"]),
             "control_graph": control_graph,
             "info": {
                 "sample_id": result["sample_id"],
@@ -330,6 +358,43 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
                 "metrics": snapshots[self.epoch]["metrics"],
             },
         }
+
+        return features, (result["mask"], result["mask_shape"])
+
+    def _load_cached(
+            self, path: Path, sample_idx: int, rep: int
+    ) -> tuple[GaussianGraphFeatures, CompressedMask]:
+        """Reads a sample from the shared cache or processes and stores it.
+
+        Args:
+            path (Path): Path to the result file.
+            sample_idx (int): Index of the subject in the split.
+            rep (int): The repetition.
+
+        Returns:
+            The transformed features and the compressed mask of the sample.
+        """
+        key = sample_idx * self.repetitions + rep
+        mask_key = ("mask", sample_idx)
+        serialized = self._cache.get(key)
+
+        if serialized is not None:
+            return (
+                torch.load(io.BytesIO(serialized), weights_only=False),
+                self._cache[mask_key],
+            )
+
+        features, mask = self._process(path)
+        features["data"] = self.transforms(features["data"])
+
+        buffer = io.BytesIO()
+        torch.save(features, buffer)
+
+        # The mask goes first, so a cached sample always has its mask
+        self._cache[mask_key] = mask
+        self._cache[key] = buffer.getvalue()
+
+        return features, mask
 
     def __len__(self) -> int:
         """Gives the length of the dataset's current split.
@@ -351,16 +416,12 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         sample_idx, rep = divmod(index, self.repetitions)
         path = self._sample_dirs[sample_idx] / f"{rep}.pt"
 
-        if self.cache_dir is not None and self._cache_path(path).exists():
-            sample = torch.load(self._cache_path(path), weights_only=False)
+        if self._cache is None:
+            features, mask = self._process(path)
+            features["data"] = self.transforms(features["data"])
         else:
-            sample = self._process(path)
+            features, mask = self._load_cached(
+                path, sample_idx % len(self._sample_dirs), rep
+            )
 
-            if self.cache_dir is not None:
-                cache_path = self._cache_path(path)
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                save_atomic(sample, cache_path)
-
-        sample["data"] = self.transforms(sample["data"])
-
-        return sample
+        return {**features, "mask": decompress_mask(*mask)}
