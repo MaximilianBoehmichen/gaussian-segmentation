@@ -80,7 +80,7 @@ def query_control_points(
         batch_coords = query_coords[i:end_idx].to(device, torch.float32).contiguous()
 
         # 1. Quantize
-        grid_idx = torch.round((batch_coords - range_min) / spacing).to(torch.long)
+        grid_idx = torch.floor((batch_coords - range_min) / spacing).to(torch.long)
 
         # 2. Clamp
         grid_idx = torch.clamp(torch.clamp(grid_idx, min=0), max=max_bounds)
@@ -185,10 +185,9 @@ class StructuredVoronoiFAISSKNN:
         self.range_max = self._to_tensor(range_max, self.D, self.device)
         self.spacing = self._to_tensor(spacing, self.D, self.device)
 
-        self.grid_shape = (
-            torch.round((self.range_max - self.range_min) / self.spacing).to(torch.long)
-            + 1
-        )
+        self.grid_shape = torch.ceil(
+            (self.range_max - self.range_min) / self.spacing
+        ).to(torch.long)
 
         self.strides = torch.tensor(
             [
@@ -204,6 +203,7 @@ class StructuredVoronoiFAISSKNN:
             torch.arange(self.grid_shape[i], device=self.device, dtype=torch.float32)
             * self.spacing[i]
             + self.range_min[i]
+            + (self.spacing[i] - 1) / 2
             for i in range(self.D)
         ]
         self.control_points = (

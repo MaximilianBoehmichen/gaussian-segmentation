@@ -106,10 +106,11 @@ def control_points(
     Returns:
         The control point coordinates and the number of control points per axis.
     """
-    grid_shape = torch.round((range_max - range_min) / spacing).to(torch.long) + 1
+    grid_shape = torch.ceil((range_max - range_min) / spacing).to(torch.long)
     axes = [
         torch.arange(int(grid_shape[i]), dtype=torch.float32) * spacing[i]
         + range_min[i]
+        + (spacing[i] - 1) / 2
         for i in range(grid_shape.numel())
     ]
 
