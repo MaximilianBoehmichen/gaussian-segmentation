@@ -45,11 +45,19 @@ type VoxelLogProbs = Float[torch.Tensor, "num_voxels num_classes"]
 type VoxelLogProbsBatch = Float[torch.Tensor, "B num_voxels num_classes"]
 type VoxelIndicesBatch = Int64[torch.Tensor, "B num_voxels"]
 type VoxelTargets = Int64[torch.Tensor, "num_voxels"]  # noqa: F821
+type VoxelIndices = Int64[torch.Tensor, "num_voxels"]  # noqa: F821
 type LabelBatch = UInt8[torch.Tensor, "B LR SI AP"]
 
 type ConfusionMatrix = Int64[torch.Tensor, "num_classes num_classes"]
 type SampleClassDice = Float[torch.Tensor, "num_samples foreground_classes"]
 type SampleMetric = Float[torch.Tensor, "num_samples"]  # noqa: F821
+
+type CellIndices = Int64[torch.Tensor, "num_cells"]  # noqa: F821
+type CellIndicesBatch = Int64[torch.Tensor, "B num_cells"]
+type CellVoxelIndices = Int64[torch.Tensor, "num_cells cell_volume"]
+type CellTokens = Float[torch.Tensor, "num_cells k_candidates dim"]
+type CellVoxelFeatures = Float[torch.Tensor, "num_cells cell_volume dim"]
+type FourierFeatures = Float32[torch.Tensor, "*batch rff_dim"]
 
 type ControlPoints = Float32[torch.Tensor, "num_control_points 3"]
 type ControlPointCandidates = Int[torch.Tensor, "num_control_points k_candidates"]

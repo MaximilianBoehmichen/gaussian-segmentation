@@ -1,11 +1,11 @@
-"""Train the GATv2 segmentation model on the Gaussians fitted by train_gaussians.py."""
+"""Train the segmentation model on the Gaussians fitted by train_gaussians.py."""
 
 import argparse
 import copy
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import faiss
 import matplotlib
@@ -27,17 +27,26 @@ from tqdm import tqdm
 
 from config.config import SegmentationConfig
 from config.types import (
+    CellIndices,
+    CellIndicesBatch,
+    CellVoxelIndices,
     ConfusionMatrix,
+    GridShape,
+    GridVector,
     SampleClassDice,
     SampleMetric,
     Split,
     VoxelCoords,
+    VoxelCoordsBatch,
+    VoxelIndices,
     VoxelIndicesBatch,
     VoxelLogProbs,
     VoxelTargets,
 )
 from gaussian_segmentation.dataset import GaussianGraphDataset, voxel_coords
 from gaussian_segmentation.models.backbones.gat import GNN1
+from gaussian_segmentation.models.backbones.graphconv import GNN2
+from gaussian_segmentation.models.heads.ce import CrossAttentionHead
 from gaussian_segmentation.models.heads.mlp import MLPHead
 from gaussian_segmentation.transforms import AddEdgeLength, AddPosToX
 
@@ -135,8 +144,8 @@ def build_loader(
     )
 
 
-def build_model(config: SegmentationConfig) -> GNN1:
-    """Builds the backbone with the MLP head.
+def build_model(config: SegmentationConfig) -> GNN1 | GNN2:
+    """Builds the configured backbone with the configured head.
 
     Args:
         config (SegmentationConfig): The training config.
@@ -144,12 +153,35 @@ def build_model(config: SegmentationConfig) -> GNN1:
     Returns:
         The model.
     """
-    head = MLPHead(
-        config.latent_dim,
-        num_classes=config.num_classes,
-        hidden_dim=config.head_hidden_dim,
-        num_layers=config.head_layers,
-    )
+    if config.head == "ce":
+        head = CrossAttentionHead(
+            config.latent_dim,
+            num_classes=config.num_classes,
+            hidden_dim=config.head_hidden_dim,
+            num_layers=config.head_layers,
+            heads=config.heads,
+            rff_sigma=config.rff_sigma,
+            rff_features=config.rff_features,
+            dropout=config.dropout,
+            attention_dropout=config.attention_dropout,
+        )
+    else:
+        head = MLPHead(
+            config.latent_dim,
+            num_classes=config.num_classes,
+            hidden_dim=config.head_hidden_dim,
+            num_layers=config.head_layers,
+        )
+
+    if config.backbone == "graphconv":
+        return GNN2(
+            head,
+            IN_CHANNELS,
+            config.hidden_dim,
+            config.latent_dim,
+            config.layers,
+            dropout=config.dropout,
+        )
 
     return GNN1(
         head,
@@ -164,57 +196,147 @@ def build_model(config: SegmentationConfig) -> GNN1:
     )
 
 
+def group_voxels_by_cell(
+        all_coords: VoxelCoords,
+        range_min: GridVector,
+        spacing: GridVector,
+        grid_shape: GridShape,
+) -> CellVoxelIndices:
+    """Groups the voxels by the cell query_control_points assigns them to.
+
+    Args:
+        all_coords (VoxelCoords): All voxel coordinates of a volume.
+        range_min (GridVector): Lower bound of the coordinates.
+        spacing (GridVector): Distance between control points along each axis.
+        grid_shape (GridShape): Number of control points along each axis.
+
+    Returns:
+        The flat voxel indices per cell, within a cell in the order of voxel_coords.
+    """
+    strides = torch.stack([grid_shape[1:].prod(), grid_shape[2], grid_shape.new_ones(())])
+    cells = (torch.floor((all_coords - range_min) / spacing).long() * strides).sum(dim=1)
+
+    return torch.argsort(cells, stable=True).view(int(grid_shape.prod()), -1)
+
+
 def control_graph_to(control_graph: dict, device: torch.device) -> dict:
     """Moves a batched control graph to the device."""
     return {key: value.to(device) for key, value in control_graph.items()}
 
 
-def sample_voxels(
-        total_voxels: Annotated[int, Gt(0)],
-        num_voxels: Annotated[int, Gt(0)],
+def sample_indices(
+        total: Annotated[int, Gt(0)],
+        num: Annotated[int, Gt(0)],
         batch_size: Annotated[int, Gt(0)],
         device: torch.device,
-) -> VoxelIndicesBatch:
-    """Samples different random voxels for each volume of a batch.
+) -> VoxelIndicesBatch | CellIndicesBatch:
+    """Samples different random voxels or cells for each volume of a batch.
 
     Args:
-        total_voxels (int): Number of voxels per volume.
-        num_voxels (int): Number of voxels to sample per volume.
+        total (int): Number of voxels or cells per volume.
+        num (int): Number to sample per volume.
         batch_size (int): Number of volumes.
         device (torch.device): _.
 
     Returns:
-        The flat voxel indices per volume.
+        The flat indices per volume.
     """
     return torch.stack(
-        [
-            torch.randperm(total_voxels, device=device)[:num_voxels]
-            for _ in range(batch_size)
-        ]
+        [torch.randperm(total, device=device)[:num] for _ in range(batch_size)]
+    )
+
+
+def sample_queries(
+        head: Literal["mlp", "ce"],
+        all_coords: VoxelCoords,
+        cell_voxels: CellVoxelIndices,
+        fraction: Annotated[float, Interval(gt=0, le=1)],
+        batch_size: Annotated[int, Gt(0)],
+        device: torch.device,
+) -> tuple[VoxelCoordsBatch | CellIndicesBatch, VoxelIndicesBatch]:
+    """Samples the training queries of the head for each volume of a batch.
+
+    Args:
+        head (Literal["mlp", "ce"]): The head type.
+        all_coords (VoxelCoords): All voxel coordinates of a volume.
+        cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
+        fraction (float): Fraction of voxels (mlp) or cells (ce) per volume.
+        batch_size (int): Number of volumes.
+        device (torch.device): _.
+
+    Returns:
+        The queries of the head and the flat voxel indices in the order of its output.
+    """
+    if head == "ce":
+        total_cells = cell_voxels.shape[0]
+        cells = sample_indices(
+            total_cells, int(total_cells * fraction), batch_size, device
+        )
+
+        return cells, cell_voxels[cells].flatten(1)
+
+    total_voxels = all_coords.shape[0]
+    indices = sample_indices(
+        total_voxels, int(total_voxels * fraction), batch_size, device
+    )
+
+    return all_coords[indices], indices
+
+
+def evaluation_queries(
+        head: Literal["mlp", "ce"],
+        all_coords: VoxelCoords,
+        cell_voxels: CellVoxelIndices,
+) -> tuple[list[VoxelCoords] | list[CellIndices], VoxelIndices]:
+    """Splits the queries of a full volume into chunks of about EVAL_CHUNK_SIZE voxels.
+
+    Args:
+        head (Literal["mlp", "ce"]): The head type.
+        all_coords (VoxelCoords): All voxel coordinates of a volume.
+        cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
+
+    Returns:
+        The query chunks and the flat voxel indices in the order of the outputs.
+    """
+    if head == "ce":
+        cells = torch.arange(cell_voxels.shape[0], device=cell_voxels.device)
+
+        return (
+            list(cells.split(EVAL_CHUNK_SIZE // cell_voxels.shape[1])),
+            cell_voxels.flatten(),
+        )
+
+    return (
+        list(all_coords.split(EVAL_CHUNK_SIZE)),
+        torch.arange(all_coords.shape[0], device=all_coords.device),
     )
 
 
 def train_one_epoch(
-        model: GNN1,
+        model: GNN1 | GNN2,
         loader: DataLoader,
         optimizer: torch.optim.Optimizer,
         scaler: torch.amp.GradScaler,
         dice_fn: DiceLoss,
+        head: Literal["mlp", "ce"],
         all_coords: VoxelCoords,
+        cell_voxels: CellVoxelIndices,
         voxel_fraction: Annotated[float, Interval(gt=0, le=1)],
         device: torch.device,
         desc: str,
 ) -> dict[str, float]:
-    """Trains the model for one epoch on random voxel subsets.
+    """Trains the model for one epoch on random voxel or cell subsets.
 
     Args:
-        model (GNN1): The model.
+        model (GNN1 | GNN2): The model.
         loader (DataLoader): The training DataLoader.
         optimizer (torch.optim.Optimizer): The optimizer.
         scaler (torch.amp.GradScaler): The AMP gradient scaler.
         dice_fn (DiceLoss): The soft Dice loss.
+        head (Literal["mlp", "ce"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
-        voxel_fraction (float): Fraction of voxels per sample and step.
+        cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
+        voxel_fraction (float): Fraction of voxels (mlp) or cells (ce) per sample and step.
         device (torch.device): _.
         desc (str): Description of the progress bar.
 
@@ -223,8 +345,6 @@ def train_one_epoch(
     """
     model.train()
 
-    total_voxels = all_coords.shape[0]
-    num_voxels = int(total_voxels * voxel_fraction)
     totals = {"loss": 0.0, "nll": 0.0, "dice": 0.0}
     steps = 0
 
@@ -235,14 +355,15 @@ def train_one_epoch(
         control_graph = control_graph_to(batch["control_graph"], device)
         masks = batch["mask"].to(device)
 
-        indices = sample_voxels(total_voxels, num_voxels, data.num_graphs, device)
-        coords = all_coords[indices]
+        queries, indices = sample_queries(
+            head, all_coords, cell_voxels, voxel_fraction, data.num_graphs, device
+        )
         targets = masks.flatten(1).gather(1, indices).long()
 
         optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast(device.type, enabled=device.type == "cuda"):
-            log_p = model(data, control_graph, coords)
+            log_p = model(data, control_graph, queries)
             nll = F.nll_loss(log_p.flatten(0, 1), targets.flatten())
             dice = dice_fn(log_p.exp().mT, targets.unsqueeze(1))
             loss = nll + dice
@@ -297,10 +418,12 @@ def foreground_dice(confusion: ConfusionMatrix) -> torch.Tensor:
 
 @torch.no_grad()
 def evaluate(
-        model: GNN1,
+        model: GNN1 | GNN2,
         loader: DataLoader,
         dice_fn: DiceLoss,
+        head: Literal["mlp", "ce"],
         all_coords: VoxelCoords,
+        cell_voxels: CellVoxelIndices,
         num_classes: Annotated[int, Gt(0)],
         device: torch.device,
         desc: str,
@@ -308,10 +431,12 @@ def evaluate(
     """Evaluates the model on all voxels of each sample.
 
     Args:
-        model (GNN1): The model.
+        model (GNN1 | GNN2): The model.
         loader (DataLoader): A DataLoader with batch size 1 and no shuffling.
         dice_fn (DiceLoss): The soft Dice loss.
+        head (Literal["mlp", "ce"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
+        cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
         num_classes (int): Number of classes.
         device (torch.device): _.
         desc (str): Description of the progress bar.
@@ -323,14 +448,15 @@ def evaluate(
 
     nlls, soft_dices, dices, psnrs = [], [], [], []
     confusion = torch.zeros(num_classes, num_classes, dtype=torch.int64)
+    query_chunks, order = evaluation_queries(head, all_coords, cell_voxels)
 
     for batch in tqdm(loader, desc=desc, leave=False):
         data = batch["data"].to(device)
         control_graph = control_graph_to(batch["control_graph"], device)
-        targets: VoxelTargets = batch["mask"].to(device).flatten().long()
+        targets: VoxelTargets = batch["mask"].to(device).flatten().long()[order]
 
         chunks = []
-        for chunk in all_coords.split(EVAL_CHUNK_SIZE):
+        for chunk in query_chunks:
             with torch.amp.autocast(device.type, enabled=device.type == "cuda"):
                 chunks.append(model(data, control_graph, chunk.unsqueeze(0))[0].float())
 
@@ -545,15 +671,26 @@ def train(config: SegmentationConfig) -> None:
             )
         )
     )
-    all_coords = voxel_coords(tuple(probe["mask"].shape[1:]), device)
+    spatial_shape = tuple(probe["mask"].shape[1:])
+    all_coords = voxel_coords(spatial_shape, device)
+
+    probe_graph = control_graph_to(probe["control_graph"], device)
+    cell_voxels = group_voxels_by_cell(
+        all_coords,
+        probe_graph["range_min"][0],
+        probe_graph["spacing"][0],
+        probe_graph["grid_shape"][0],
+    )
 
     model = build_model(config).to(device)
     print(
         summary(
             model,
             probe["data"].to(device),
-            control_graph_to(probe["control_graph"], device),
-            all_coords[:1000].unsqueeze(0),
+            probe_graph,
+            torch.arange(2, device=device).unsqueeze(0)
+            if config.head == "ce"
+            else all_coords[:1000].unsqueeze(0),
         )
     )
 
@@ -600,7 +737,9 @@ def train(config: SegmentationConfig) -> None:
             optimizer,
             scaler,
             dice_fn,
+            config.head,
             all_coords,
+            cell_voxels,
             config.voxel_fraction,
             device,
             f"train {epoch}",
@@ -611,7 +750,9 @@ def train(config: SegmentationConfig) -> None:
             model,
             val_loader,
             dice_fn,
+            config.head,
             all_coords,
+            cell_voxels,
             config.num_classes,
             device,
             f"val {epoch}",
@@ -650,7 +791,9 @@ def train(config: SegmentationConfig) -> None:
         model,
         test_loader,
         dice_fn,
+        config.head,
         all_coords,
+        cell_voxels,
         config.num_classes,
         device,
         "test",
@@ -668,7 +811,7 @@ def train(config: SegmentationConfig) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Train a GATv2 segmentation model on fitted Gaussians.",
+        description="Train a segmentation model on fitted Gaussians.",
     )
     parser.add_argument(
         "--data_path",
@@ -705,7 +848,7 @@ if __name__ == "__main__":
         "--voxel_fraction",
         type=float,
         default=0.1,
-        help="Fraction of voxels per sample and training step.",
+        help="Fraction of voxels (mlp) or cells (ce) per sample and training step.",
     )
     parser.add_argument(
         "--cache",
@@ -713,14 +856,30 @@ if __name__ == "__main__":
         help="Lazily cache the samples in memory, shared between the workers.",
     )
     parser.add_argument(
-        "--hidden_dim", type=int, default=128, help="Width of the GATv2 layers."
+        "--backbone",
+        type=str,
+        default="graphconv",
+        choices=["gat", "graphconv"],
+        help="The GNN backbone.",
+    )
+    parser.add_argument(
+        "--head",
+        type=str,
+        default="ce",
+        choices=["mlp", "ce"],
+        help="The head, MLP or cross-attention.",
+    )
+    parser.add_argument(
+        "--hidden_dim", type=int, default=128, help="Width of the backbone layers."
     )
     parser.add_argument(
         "--latent_dim", type=int, default=32, help="Latent size per node."
     )
-    parser.add_argument("--layers", type=int, default=6, help="Number of GATv2 layers.")
     parser.add_argument(
-        "--heads", type=int, default=4, help="Attention heads per layer."
+        "--layers", type=int, default=6, help="Number of backbone layers."
+    )
+    parser.add_argument(
+        "--heads", type=int, default=4, help="Attention heads of the GATv2 layers and the ce head."
     )
     parser.add_argument("--dropout", type=float, default=0.0, help="Feature dropout.")
     parser.add_argument(
@@ -730,13 +889,25 @@ if __name__ == "__main__":
         help="Dropout of the attention weights.",
     )
     parser.add_argument(
-        "--head_hidden_dim", type=int, default=128, help="Width of the MLP head."
+        "--head_hidden_dim", type=int, default=128, help="Width of the head."
     )
     parser.add_argument(
         "--head_layers",
         type=int,
         default=2,
-        help="Linear layers of the MLP head.",
+        help="Layers of the head (mlp: linear layers, ce: cross-attention blocks).",
+    )
+    parser.add_argument(
+        "--rff_sigma",
+        type=float,
+        default=0.1,
+        help="Standard deviation of the RFF frequencies of the ce head, in 1/voxel.",
+    )
+    parser.add_argument(
+        "--rff_features",
+        type=int,
+        default=64,
+        help="Number of RFF frequencies of the ce head.",
     )
     parser.add_argument(
         "--num_classes", type=int, default=5, help="Number of output classes."

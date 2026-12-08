@@ -6,7 +6,7 @@ from torch import nn
 from torch_geometric.data import Batch
 from torch_geometric.nn import GATv2Conv
 
-from config.types import VoxelCoordsBatch, VoxelLogProbsBatch
+from config.types import CellIndicesBatch, VoxelCoordsBatch, VoxelLogProbsBatch
 from gaussian_segmentation.dataset import ControlGraphBatch
 
 
@@ -35,7 +35,7 @@ class GNN1(nn.Module):
         """Initializes the model.
 
         Args:
-            head (nn.Module): Called with (latents, data, control_graph, coords).
+            head (nn.Module): Called with (latents, data, control_graph, queries).
             in_channels (int): Number of node features.
             hidden_dim (int): Width of the GATv2 layers, must be divisible by heads.
             latent_dim (int): Size of the latent vector per node.
@@ -80,14 +80,15 @@ class GNN1(nn.Module):
             self,
             data: Batch,
             control_graph: ControlGraphBatch,
-            coords: VoxelCoordsBatch,
+            queries: VoxelCoordsBatch | CellIndicesBatch,
     ) -> VoxelLogProbsBatch:
         """Computes the node latents and passes them to the head.
 
         Args:
             data (Batch): The batched Gaussian graphs.
             control_graph (ControlGraphBatch): The batched control graphs.
-            coords (VoxelCoordsBatch): The voxel coordinates per sample.
+            queries (VoxelCoordsBatch | CellIndicesBatch): Passed to the head, the voxel
+                coordinates for MLPHead or the cell indices for CrossAttentionHead.
 
         Returns:
             The output of the head.
@@ -102,4 +103,4 @@ class GNN1(nn.Module):
                 x = F.leaky_relu(x, negative_slope=0.2)
                 x = F.dropout(x, p=self.dropout, training=self.training)
 
-        return self.head(self.output_proj(x), data, control_graph, coords)
+        return self.head(self.output_proj(x), data, control_graph, queries)

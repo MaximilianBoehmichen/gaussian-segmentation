@@ -77,8 +77,10 @@ class SegmentationConfig:
     fit_epoch: int = 1000  # Saved snapshot of the Gaussian fitting
     repetitions: int = 10  # Fits per subject for train and test, val uses 1
     k_graph: int = 16
-    voxel_fraction: float = 0.1  # Fraction of voxels per sample and training step
+    voxel_fraction: float = 0.1  # Fraction of voxels (mlp) or cells (ce) per sample and training step
     cache: bool = False
+    backbone: Literal["gat", "graphconv"] = "graphconv"
+    head: Literal["mlp", "ce"] = "ce"
     hidden_dim: int = 128
     latent_dim: int = 32
     layers: int = 6
@@ -86,7 +88,9 @@ class SegmentationConfig:
     dropout: float = 0.0
     attention_dropout: float = 0.0
     head_hidden_dim: int = 128
-    head_layers: int = 2
+    head_layers: int = 2  # Linear layers (mlp) or cross-attention blocks (ce)
+    rff_sigma: float = 0.1
+    rff_features: int = 64
     num_classes: int = 5
     wandb_project: str = "gaussian-segmentation"
     wandb_entity: str | None = None
