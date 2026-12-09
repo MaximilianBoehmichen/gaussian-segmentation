@@ -5,10 +5,26 @@ from torch_geometric.utils import coalesce
 
 
 class AddPosToX(BaseTransform):
-    """Appends the raw voxel positions to the node features."""
+    """Appends the voxel positions, mapped to about [-1, 1], to the node features.
+
+    The positions are centered on the volume and divided by half of its largest side,
+    the same factor for every axis. data.pos itself stays in voxel units.
+    """
+
+    center: torch.Tensor
+    half_extent: float
+
+    def __init__(self, spatial_shape: tuple[int, ...] = (160, 192, 224)) -> None:
+        """Initializes the transform.
+
+        Args:
+            spatial_shape (tuple[int, ...]): Shape of the volume, the OASIS shape by default.
+        """
+        self.center = (torch.tensor(spatial_shape, dtype=torch.float32) - 1) / 2
+        self.half_extent = max(spatial_shape) / 2
 
     def forward(self, data: Data) -> Data:
-        """Adds the positions to data.x.
+        """Adds the normalized positions to data.x.
 
         Args:
             data (Data): The graph.
@@ -16,7 +32,8 @@ class AddPosToX(BaseTransform):
         Returns:
             The graph with 3 additional node features.
         """
-        data.x = torch.cat([data.x, data.pos], dim=-1)
+        pos = (data.pos - self.center.to(data.pos)) / self.half_extent
+        data.x = torch.cat([data.x, pos], dim=-1)
 
         return data
 
