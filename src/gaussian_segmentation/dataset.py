@@ -5,9 +5,9 @@ from multiprocessing.managers import DictProxy, SyncManager
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-import faiss
 import torch
 from annotated_types import Ge, Gt, Interval
+from scipy.spatial import KDTree
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
@@ -23,7 +23,6 @@ from config.types import (
     GridVector,
     GridVectorBatch,
     KBatch,
-    MuTensor,
     OasisLabel,
     Split,
     VoxelCoords,
@@ -35,6 +34,7 @@ from gaussian_fitting.results import decompress_mask
 
 # Number of fitted samples per folder of the train_gaussians.py output
 EXPECTED_SAMPLES: dict[str, int] = {"train": 394, "val": 20}
+KNN_WORKERS = 2
 
 
 class ControlGraph(TypedDict):
@@ -69,26 +69,22 @@ class GaussianGraphSample(GaussianGraphFeatures):
     mask: OasisLabel
 
 
-def gaussian_knn_graph(mus: MuTensor, k: int) -> EdgeIndex:
+def gaussian_knn_graph(tree: KDTree, k: int) -> EdgeIndex:
     """Exact L2 kNN graph between the Gaussians on the CPU.
 
     Args:
-        mus (MuTensor): The Gaussian centers.
+        tree (KDTree): The KD-tree of the Gaussian centers.
         k (int): Neighbors per Gaussian.
 
     Returns:
         The edges with flow neighbor -> center (PyG source_to_target).
     """
-    points = mus.detach().cpu().float().contiguous().numpy()
-
-    index = faiss.IndexFlatL2(points.shape[1])
-    index.add(points)
-    _, neighbors = index.search(points, k + 1)
+    _, neighbors = tree.query(tree.data, k + 1, workers=KNN_WORKERS)
 
     src = torch.from_numpy(
         neighbors[:, 1:]
     ).flatten()  # first neighbor is the Gaussian itself
-    dst = torch.arange(points.shape[0]).repeat_interleave(k)
+    dst = torch.arange(tree.n).repeat_interleave(k)
 
     return torch.stack([src, dst])
 
@@ -120,21 +116,19 @@ def control_points(
 
 
 def control_point_candidates(
-    mus: MuTensor, points: ControlPoints, k_candidates: int
+        tree: KDTree, points: ControlPoints, k_candidates: int
 ) -> ControlPointCandidates:
     """Exact L2 candidate pool of the Gaussians per control point on the CPU.
 
     Args:
-        mus (MuTensor): The Gaussian centers.
+        tree (KDTree): The KD-tree of the Gaussian centers.
         points (ControlPoints): The control point coordinates.
         k_candidates (int): Candidates per control point.
 
     Returns:
         The candidate indices per control point.
     """
-    index = faiss.IndexFlatL2(mus.shape[1])
-    index.add(mus.detach().cpu().float().contiguous().numpy())
-    _, candidates = index.search(points.contiguous().numpy(), k_candidates)
+    _, candidates = tree.query(points.numpy(), k_candidates, workers=KNN_WORKERS)
 
     return torch.from_numpy(candidates).to(torch.int32)
 
@@ -210,6 +204,7 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         k_graph: Annotated[int, Gt(0)] = 16,
         val_fraction: Annotated[float, Interval(gt=0, lt=1)] = 0.1,
         split_seed: int = 848577,
+            overfit: bool = False,
     ) -> None:
         """Initializes the dataset.
 
@@ -225,6 +220,7 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
             k_graph (int): Neighbors per Gaussian in the L2 Gaussian graph.
             val_fraction (float): Fraction of the train/ samples used for "val".
             split_seed (int): Seed of the train/val split.
+            overfit (bool): Whether every split is the first train/ sample, for overfit tests.
         """
         self.root = Path(root)
         self.transforms = transforms
@@ -232,7 +228,9 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         self.repetitions = repetitions
         self.k_graph = k_graph
 
-        self._sample_dirs = self._select_samples(split, val_fraction, split_seed)
+        self._sample_dirs = self._select_samples(
+            split, val_fraction, split_seed, overfit
+        )
 
         missing = [
             d / f"{r}.pt"
@@ -275,7 +273,7 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         return dirs
 
     def _select_samples(
-        self, split: Split, val_fraction: float, seed: int
+            self, split: Split, val_fraction: float, seed: int, overfit: bool
     ) -> list[Path]:
         """Selects the sample dirs of the split.
 
@@ -283,10 +281,14 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
             split (Split): Split of the dataset.
             val_fraction (float): Fraction of the train/ samples used for "val".
             seed (int): Seed of the train/val split.
+            overfit (bool): Whether to select only the first train/ sample, unchecked.
 
         Returns:
             The sorted sample dirs of the split.
         """
+        if overfit:
+            return sorted(d for d in (self.root / "train").iterdir() if d.is_dir())[:1]
+
         if split == "test":
             return self._list_samples("val")
 
@@ -330,7 +332,8 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         L = model.get_L_matrix()
         tril = torch.tril_indices(model.D, model.D)
 
-        edge_index = gaussian_knn_graph(mus, self.k_graph)
+        tree = KDTree(mus.numpy())
+        edge_index = gaussian_knn_graph(tree, self.k_graph)
 
         data = Data(
             x=torch.cat([L[:, tril[0], tril[1]], model.intensities], dim=-1),
@@ -343,7 +346,7 @@ class GaussianGraphDataset(Dataset[GaussianGraphSample]):
         points, grid_shape = control_points(model.coord_min, model.coord_max, spacing)
 
         control_graph: ControlGraph = {
-            "candidates": control_point_candidates(mus, points, config.k_candidates),
+            "candidates": control_point_candidates(tree, points, config.k_candidates),
             "range_min": model.coord_min,
             "spacing": spacing,
             "grid_shape": grid_shape,

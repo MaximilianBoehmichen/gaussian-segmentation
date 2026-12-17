@@ -28,6 +28,7 @@ dependencies = [
     "annotated-types>=0.8.0",
     "wandb>=0.31.2",
     "tabulate>=0.10.0",
+    "scipy>=1.18.1",
 ]
 
 [build-system]

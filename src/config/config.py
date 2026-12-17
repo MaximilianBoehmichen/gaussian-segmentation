@@ -79,6 +79,7 @@ class SegmentationConfig:
     k_graph: int = 16
     voxel_fraction: float = 0.1  # Fraction of voxels (mlp) or cells (ce) per sample and training step
     cache: bool = False
+    overfit: bool = False  # Train, validate and test on the first train/ subject
     backbone: Literal["gat", "graphconv"] = "graphconv"
     head: Literal["mlp", "ce"] = "ce"
     hidden_dim: int = 128
