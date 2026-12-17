@@ -11,7 +11,7 @@ File layout::
         "split", "sample_id", "repetition", "seed",
         "model_args": dict,         # kwargs to rebuild GaussianIntensityField
         "mask": bytes,              # zlib-compressed uint8 label volume from
-        "mask_shape": tuple,        # OasisL2RDataset; use load_result() to decode
+        "mask_shape": tuple,        # OasisL2RDataset; use results.load_result() to decode
         "intensity_min", "intensity_max": float,  # original range; the image is
                                     # min-max scaled to [0, 1] before training
         "epochs": {
@@ -33,7 +33,6 @@ import gc
 import json
 import math
 import time
-import zlib
 from dataclasses import asdict
 from pathlib import Path
 
@@ -47,6 +46,7 @@ from config.config import TrainingConfig
 from gaussian_fitting import knn
 from gaussian_fitting.gaussian_representation import GaussianIntensityField
 from gaussian_fitting.oasis_l2r.dataset import OasisL2RDataset
+from gaussian_fitting.results import build_knn_index, compress_mask, save_atomic
 from gaussian_fitting.sampling import get_loss_and_sampling
 from gaussian_fitting.train import TrainConfig
 
@@ -60,23 +60,6 @@ SEARCH_DEFAULTS = TrainConfig()
 def config_to_dict(config: TrainingConfig) -> dict:
     """Converts the config into a dict without Path objects."""
     return {k: str(v) if isinstance(v, Path) else v for k, v in asdict(config).items()}
-
-
-def build_knn_index(
-        gs: GaussianIntensityField, config: TrainingConfig, device: torch.device
-) -> knn.StructuredVoronoiFAISSKNN:
-    return knn.StructuredVoronoiFAISSKNN(
-        config.k,
-        dim=3,
-        range_min=gs.coord_min,
-        range_max=gs.coord_max,
-        spacing=float(config.cell_size),
-        nlist=int(math.sqrt(gs.num_gaussians)),
-        nprobe=config.nprobe,
-        k_candidates=config.k_candidates,
-        device=device,
-        metric=config.distance,
-    )
 
 
 @torch.no_grad()
@@ -153,30 +136,6 @@ def min_max_scale(sample: dict) -> dict:
     sample["info"]["intensity_max"] = i_max.item()
 
     return sample
-
-
-def save_atomic(obj: dict, path: Path) -> None:
-    """Writes to a temp file first so a crash never leaves a broken file."""
-    tmp_path = path.with_suffix(".pt.tmp")
-    torch.save(obj, tmp_path)
-    tmp_path.replace(path)
-
-
-def compress_mask(mask: torch.Tensor) -> tuple[bytes, tuple[int, ...]]:
-    """Losslessly compresses a uint8 label volume (~30x smaller for OASIS)."""
-    return zlib.compress(mask.to(torch.uint8).numpy().tobytes(), 6), tuple(mask.shape)
-
-
-def decompress_mask(data: bytes, shape: tuple[int, ...]) -> torch.Tensor:
-    return torch.frombuffer(bytearray(zlib.decompress(data)), dtype=torch.uint8).view(shape)
-
-
-def load_result(path: Path | str) -> dict:
-    """Loads a result file with the mask decoded to a uint8 tensor."""
-    result = torch.load(path, weights_only=False)
-    result["mask"] = decompress_mask(result["mask"], result.pop("mask_shape"))
-
-    return result
 
 
 def train_sample(
