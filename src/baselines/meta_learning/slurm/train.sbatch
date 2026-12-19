@@ -28,11 +28,11 @@ STAGE1_LOOPS="${STAGE1_LOOPS:-64}"
 STAGE1_ARGS="${STAGE1_ARGS:-}"; STAGE2A_ARGS="${STAGE2A_ARGS:-}"; STAGE2B_ARGS="${STAGE2B_ARGS:-}"
 
 CKPT_DIR="$RUN_DIR/phase1/checkpoints"
-FINAL_CKPT=$(ls "$CKPT_DIR"/stage1_loop_"$(printf %04d "$STAGE1_LOOPS")"_*.pth 2>/dev/null | head -1)
+FINAL_CKPT="$CKPT_DIR/stage1_loop_$(printf %04d "$STAGE1_LOOPS").pth"   # stage1.py: f"stage1_loop_{loop:04d}.pth"
 STAGE1_COMMON=(--dataset_path "$DATA_ROOT" --output_path "$OUT_ROOT" --compression_factor "$CF"
                --max_dataset_loops "$STAGE1_LOOPS" --wandb_mode "$WB_MODE")
 
-if [ -n "$FINAL_CKPT" ]; then
+if [ -f "$FINAL_CKPT" ]; then
     echo "Stage 1 already finished: $FINAL_CKPT"
 elif [ -f "$RUN_DIR/phase1/stage1_latest.pth" ]; then
     # shellcheck disable=SC2086  # the extra arguments are split on purpose
@@ -42,8 +42,8 @@ else
     step stage1 "$ML/stage1.py" "${STAGE1_COMMON[@]}" --run_name "$RUN" $STAGE1_ARGS
 fi
 
-if [ "$DRY_RUN" != 1 ] && ! ls "$CKPT_DIR"/stage1_loop_"$(printf %04d "$STAGE1_LOOPS")"_*.pth >/dev/null 2>&1; then
-    echo "Stage 1 has no final checkpoint (loop $STAGE1_LOOPS) in $CKPT_DIR: resubmit to continue"
+if [ "$DRY_RUN" != 1 ] && [ ! -f "$FINAL_CKPT" ]; then
+    echo "Stage 1 has no final checkpoint $FINAL_CKPT: resubmit to continue"
     exit 1
 fi
 
