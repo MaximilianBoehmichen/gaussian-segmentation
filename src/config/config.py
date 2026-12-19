@@ -80,11 +80,11 @@ class SegmentationConfig:
     voxel_fraction: float = 0.1  # Fraction of voxels (mlp) or cells (ce) per sample and training step
     cache: bool = False
     overfit: bool = False  # Train, validate and test on the first train/ subject
-    backbone: Literal["gat", "graphconv"] = "graphconv"
+    backbone: Literal["gat", "graphconv", "unet"] = "graphconv"
     head: Literal["mlp", "ce"] = "ce"
     hidden_dim: int = 128
     latent_dim: int = 32
-    layers: int = 6
+    layers: int = 6  # Unused by the unet
     heads: int = 4
     dropout: float = 0.0
     attention_dropout: float = 0.0

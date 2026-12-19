@@ -32,6 +32,7 @@ from config.types import (
     VoxelTargets,
 )
 from gaussian_segmentation.models.backbones.gat import GNN1
+from gaussian_segmentation.models.backbones.graph_unet import GNN3
 from gaussian_segmentation.models.backbones.graphconv import GNN2
 
 EVAL_CHUNK_SIZE = 100_000
@@ -179,7 +180,7 @@ def save_prediction(
 
 @torch.no_grad()
 def evaluate(
-        model: GNN1 | GNN2,
+        model: GNN1 | GNN2 | GNN3,
         loader: DataLoader,
         dice_fn: DiceLoss,
         head: Literal["mlp", "ce"],
@@ -193,7 +194,7 @@ def evaluate(
     """Evaluates the model on all voxels of each sample.
 
     Args:
-        model (GNN1 | GNN2): The model.
+        model (GNN1 | GNN2 | GNN3): The model.
         loader (DataLoader): A DataLoader with batch size 1 and no shuffling.
         dice_fn (DiceLoss): The soft Dice loss.
         head (Literal["mlp", "ce"]): The head type.

@@ -41,10 +41,15 @@ from gaussian_segmentation.evaluation import (
     stability_log,
 )
 from gaussian_segmentation.models.backbones.gat import GNN1
+from gaussian_segmentation.models.backbones.graph_unet import GNN3
 from gaussian_segmentation.models.backbones.graphconv import GNN2
 from gaussian_segmentation.models.heads.ce import CrossAttentionHead
 from gaussian_segmentation.models.heads.mlp import MLPHead
-from gaussian_segmentation.transforms import AddEdgeLength, AddPosToX
+from gaussian_segmentation.transforms import (
+    AddControlLevels,
+    AddEdgeLength,
+    AddPosToX,
+)
 
 # 6 Cholesky + intensity + 3 position, and 3 relative position + length
 IN_CHANNELS = 10
@@ -77,10 +82,15 @@ def build_dataset(
     Returns:
         The dataset.
     """
+    transforms = [AddPosToX(), AddEdgeLength()]
+
+    if config.backbone == "unet":
+        transforms.append(AddControlLevels())
+
     return GaussianGraphDataset(
         config.data_path,
         split,
-        transforms=Compose([AddPosToX(), AddEdgeLength()]),
+        transforms=Compose(transforms),
         cache=config.cache,
         epoch=config.fit_epoch,
         repetitions=repetitions,
@@ -119,7 +129,7 @@ def build_loader(
     )
 
 
-def build_model(config: SegmentationConfig) -> GNN1 | GNN2:
+def build_model(config: SegmentationConfig) -> GNN1 | GNN2 | GNN3:
     """Builds the configured backbone with the configured head.
 
     Args:
@@ -155,6 +165,15 @@ def build_model(config: SegmentationConfig) -> GNN1 | GNN2:
             config.hidden_dim,
             config.latent_dim,
             config.layers,
+            dropout=config.dropout,
+        )
+
+    if config.backbone == "unet":
+        return GNN3(
+            head,
+            IN_CHANNELS,
+            config.hidden_dim,
+            config.latent_dim,
             dropout=config.dropout,
         )
 
@@ -254,7 +273,7 @@ def sample_queries(
 
 
 def train_one_epoch(
-        model: GNN1 | GNN2,
+        model: GNN1 | GNN2 | GNN3,
         loader: DataLoader,
         optimizer: torch.optim.Optimizer,
         scaler: torch.amp.GradScaler,
@@ -269,7 +288,7 @@ def train_one_epoch(
     """Trains the model for one epoch on random voxel or cell subsets.
 
     Args:
-        model (GNN1 | GNN2): The model.
+        model (GNN1 | GNN2 | GNN3): The model.
         loader (DataLoader): The training DataLoader.
         optimizer (torch.optim.Optimizer): The optimizer.
         scaler (torch.amp.GradScaler): The AMP gradient scaler.
@@ -542,7 +561,7 @@ if __name__ == "__main__":
         "--backbone",
         type=str,
         default="graphconv",
-        choices=["gat", "graphconv"],
+        choices=["gat", "graphconv", "unet"],
         help="The GNN backbone.",
     )
     parser.add_argument(
@@ -559,7 +578,7 @@ if __name__ == "__main__":
         "--latent_dim", type=int, default=32, help="Latent size per node."
     )
     parser.add_argument(
-        "--layers", type=int, default=6, help="Number of backbone layers."
+        "--layers", type=int, default=6, help="Number of backbone layers, unused by the unet."
     )
     parser.add_argument(
         "--heads", type=int, default=4, help="Attention heads of the GATv2 layers and the ce head."

@@ -1,5 +1,6 @@
 import torch
-from torch_geometric.data import Data
+from scipy.spatial import KDTree
+from torch_geometric.data import Data, HeteroData
 from torch_geometric.transforms import BaseTransform
 from torch_geometric.utils import coalesce
 
@@ -92,3 +93,71 @@ class ToBidirectional(BaseTransform):
         )
 
         return data
+
+
+class AddControlLevels(BaseTransform):
+    """Adds coarser levels of control nodes and converts the graph to a HeteroData.
+
+    The Gaussians are the nodes of "level0". Each further level has a control node at the
+    center of every occupied grid cell, its features are its normalized position. "down"
+    edges connect each node to the control node of its cell, "near" edges connect the
+    neighbors within a level: the edges of the data on level 0, the up to 26 adjacent
+    cells on the other levels. The edge_attr of the data is dropped.
+    """
+
+    cell_sizes: tuple[int, ...]
+    center: torch.Tensor
+    half_extent: float
+
+    def __init__(
+            self,
+            cell_sizes: tuple[int, ...] = (8, 16, 32),
+            spatial_shape: tuple[int, ...] = (160, 192, 224),
+    ) -> None:
+        """Initializes the transform.
+
+        Args:
+            cell_sizes (tuple[int, ...]): Cell size of each level in voxels, each a multiple
+                of the previous one.
+            spatial_shape (tuple[int, ...]): Shape of the volume, the OASIS shape by default.
+        """
+        self.cell_sizes = cell_sizes
+        self.center = (torch.tensor(spatial_shape, dtype=torch.float32) - 1) / 2
+        self.half_extent = max(spatial_shape) / 2
+
+    def forward(self, data: Data) -> HeteroData:
+        """Builds the levels of the data.
+
+        Args:
+            data (Data): The graph of the Gaussians, on the CPU.
+
+        Returns:
+            The graph with the node types "level0", "level1", ...
+        """
+        graph = HeteroData()
+        graph["level0"].x = data.x
+        graph["level0"].pos = data.pos
+        graph["level0", "near", "level0"].edge_index = data.edge_index
+
+        pos = data.pos
+
+        for level, cell_size in enumerate(self.cell_sizes, start=1):
+            cells, control_nodes = torch.unique(
+                torch.floor(pos / cell_size).long(), dim=0, return_inverse=True
+            )
+            neighbors = torch.from_numpy(
+                KDTree(cells.numpy()).query_pairs(
+                    1, p=float("inf"), output_type="ndarray"
+                )
+            ).T
+            pos = cells * cell_size + (cell_size - 1) / 2
+
+            graph[f"level{level}"].x = (pos - self.center) / self.half_extent
+            graph[f"level{level - 1}", "down", f"level{level}"].edge_index = torch.stack(
+                [torch.arange(control_nodes.numel()), control_nodes]
+            )
+            graph[f"level{level}", "near", f"level{level}"].edge_index = torch.cat(
+                [neighbors, neighbors.flip(0)], dim=1
+            )
+
+        return graph
