@@ -1,3 +1,10 @@
+"""
+Training entry point for fitting GaussianIntensityField models to the OASIS dataset: defines
+the TrainConfig hyperparameters, the main optimization loop (KNN-cached forward passes, AMP,
+LR scheduling, checkpointing/visualization), and the CLI script that iterates over the
+dataset's train/val/test subjects to fit and save compressed Gaussian representations.
+"""
+
 import time
 import math
 import warnings
@@ -30,9 +37,9 @@ torch.set_float32_matmul_precision('high')
 @dataclass
 class TrainConfig:
     compression_factor: float = 10.0
-    max_epochs: int = 101
-    logging_rate: int = 20
-    saving_rate: int = 20
+    max_epochs: int = 1000
+    logging_rate: int = 50
+    saving_rate: int = 50
     sample_prop: float = 0.1
     # Component-specific learning rates
     lr_mus: float = 1e-1
@@ -46,8 +53,8 @@ class TrainConfig:
     knn_type: str = 'structured_voronoi'  # 'knn', 'voronoi', 'structured_voronoi'
     knn_update_rate: int = 50
     K: int = 24
-    k_graph: int = 15
-    K_candidates: int = 300  # For structured component
+    k_graph: int = 24
+    K_candidates: int = 256  # For structured component
     deform_control_points_per_dim: Tuple[int, int, int] = (20, 20, 20)  # For structured component
     voronoi_nlist: int = 1024  # Ideally should be ~sqrt(centroids). For voronoi component
     voronoi_nprobe: int = 32  # Should be 1% - 10% of nlist. For voronoi component
@@ -368,7 +375,7 @@ def process_oasis_dataset(dataset_dir: Path, results_dir: Path, device: torch.de
         print(f"\n========== Processing Split: {split} ==========")
         split_out_dir.mkdir(parents=True, exist_ok=True)
 
-        for subject_path in tqdm.tqdm(list(split_in_dir.iterdir())[:2], desc=f"Processing {split} subjects"):
+        for subject_path in tqdm.tqdm(list(split_in_dir.iterdir()), desc=f"Processing {split} subjects"):
             if not subject_path.is_dir():
                 continue
 
@@ -436,7 +443,7 @@ if __name__ == '__main__':
                         help="Enable intermediate saving of loss and PSNR metric plots.")
     parser.add_argument("--log_images", action="store_true",
                         help="Enable saving of visualization images along with the saved checkpoints.")
-    parser.add_argument("--num_reruns", type=int, default=3,
+    parser.add_argument("--num_reruns", type=int, default=1,
                         help="Number of times to rerun the entire script for dataset augmentation.")
 
     args = parser.parse_args()
