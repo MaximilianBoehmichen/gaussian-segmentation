@@ -995,7 +995,7 @@ def evaluate_single_stage1_directory(
             cfg.max_vis_subjects < 0 or subj_idx < cfg.max_vis_subjects
         )
 
-        for step_idx in tqdm(range(1, max_required_step + 1), desc=f"Fine-tuning subj {subj_idx}:"):
+        for step_idx in tqdm.tqdm(range(1, max_required_step + 1), desc=f"Fine-tuning subj {subj_idx}:"):
             t_step_start = time.perf_counter()
             optimizer.zero_grad(set_to_none=True)
 
