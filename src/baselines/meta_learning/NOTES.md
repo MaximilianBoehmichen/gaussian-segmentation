@@ -43,6 +43,9 @@ and run `wandb sync` later.
 
 - One group per run directory (`cf_10-<timestamp>`), and `job_type` names the stage.
 - `stage1`: one run, `train/*` against `dataset_loops`. Resuming continues the same W&B run.
+  `train/batch_dice_fg` and `train/batch_dice_all` (added 2026-12-19) are the Dice of the inner steps'
+  predictions on their sampled voxels, over all subjects of the loop. Stage 2A logs no Dice: it loads
+  the images only.
 - `stage2a`: one run per Stage 1 checkpoint. It logs `subjects/*` live, one point per fitted subject,
   and `train/*` (curves over `fit_step`, averaged over subjects) once all subjects are fitted.
 - `stage2b`: one run per Stage 2A checkpoint, `train/*` against `head_loop`.
@@ -52,9 +55,11 @@ and run `wandb sync` later.
   - `val_images/<subject>/stage1_loop_XXXX` against `stage2a_fit_steps`: for the first
     `--wandb_image_subjects` subjects (default 2), one image with the middle slice along each of
     the 3 axes. Rows: input, reconstruction, then true and predicted labels drawn over the input
-    (half opaque, background not drawn).
+    (half opaque, background not drawn). One panel per Stage 1 checkpoint, the slider moving through T_f.
+  - `val_progress/<subject>` against `stage1_dataset_loops` (added 2026-12-19): the same image at the
+    largest T_f, one panel per subject, the slider moving through the Stage 1 checkpoints.
   - `val_tables/checkpoint_summary`: the full T_o × T_f × head-loop table.
-  - With `--eval_split test`, the prefixes are `test/`, `test_images/` and `test_tables/`.
+  - With `--eval_split test`, the prefixes are `test/`, `test_images/`, `test_progress/` and `test_tables/`.
 
 ## Decisions for now (to revisit together)
 

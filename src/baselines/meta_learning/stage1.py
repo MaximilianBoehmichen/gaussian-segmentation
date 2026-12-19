@@ -399,6 +399,44 @@ def multiclass_focal_loss(
     return (-focal_weight * target_log_probs).mean()
 
 
+@torch.no_grad()
+def batch_dice_counts(pred_labels: torch.Tensor, true_labels: torch.Tensor, num_classes: int) -> torch.Tensor:
+    """
+    Per-class Dice counts of a batch of voxels, to be summed over batches before computing Dice.
+
+    Args:
+        pred_labels (torch.Tensor): Predicted integer labels of shape (N,).
+        true_labels (torch.Tensor): Ground truth integer labels of shape (N,).
+        num_classes (int): Number of segmentation classes C.
+
+    Returns:
+        torch.Tensor: (2, C) int64 tensor on the labels' device: intersections, then |pred| + |true|.
+    """
+    pred_labels = pred_labels.reshape(-1).long()
+    true_labels = true_labels.reshape(-1).long()
+    intersection = torch.bincount(true_labels[pred_labels == true_labels], minlength=num_classes)
+    cardinality = (torch.bincount(pred_labels, minlength=num_classes)
+                   + torch.bincount(true_labels, minlength=num_classes))
+    return torch.stack([intersection[:num_classes], cardinality[:num_classes]])
+
+
+def dice_from_count_tensor(counts: torch.Tensor) -> Tuple[List[float], float, float]:
+    """
+    Dice per class and macro averages from summed `batch_dice_counts` (a class absent from both scores 1).
+
+    Args:
+        counts (torch.Tensor): (2, C) intersections and cardinalities.
+
+    Returns:
+        Tuple[List[float], float, float]: Dice per class, mean over all classes, mean over foreground classes 1..C-1.
+    """
+    inter, card = counts.detach().double().cpu().unbind(0)
+    per_class = [1.0 if c == 0 else float(2.0 * i / c) for i, c in zip(inter.tolist(), card.tolist())]
+    dice_all = float(np.mean(per_class))
+    dice_fg = float(np.mean(per_class[1:])) if len(per_class) > 1 else dice_all
+    return per_class, dice_all, dice_fg
+
+
 def discover_split_subjects(split_dir: Path) -> List[Path]:
     """
     Finds all valid subject directories inside a split directory (`train`, `val`, or `test`).
@@ -600,12 +638,16 @@ def execute_stochastic_inner_steps(
         seg_u8_gpu: torch.Tensor,
         batch_size: int,
         cfg: Stage1Config,
-        amp_enabled: bool
+        amp_enabled: bool,
+        dice_counts: Optional[torch.Tensor] = None
 ) -> Tuple[float, float, float, float, float]:
     """
     Executes `cfg.inner_steps` stochastic gradient updates on a single subject using a random
     voxel batch of size `batch_size = round(num_voxels * sample_prop)` per step, while profiling
     peak VRAM allocated during forward and backward propagation.
+
+    If `dice_counts` ((2, C) int64, on the device) is given, the Dice counts of every inner step's
+    predictions on its voxel batch are added to it.
     """
     device = coords_flat.device
     is_cuda = device.type == 'cuda'
@@ -645,6 +687,9 @@ def execute_stochastic_inner_steps(
                 max_bound_mult=cfg.max_weight_bound_mult
             )
             l_inner = l_recon + l_cls + l_reg
+
+        if dice_counts is not None:
+            dice_counts += batch_dice_counts(seg_logits.detach().argmax(dim=-1), b_seg, seg_logits.shape[-1])
 
         if is_cuda:
             fwd_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2)
@@ -943,6 +988,7 @@ def run_stage1_training(
             loop_recon_loss = 0.0
             loop_cls_loss = 0.0
             loop_reg_loss = 0.0
+            loop_dice_counts = torch.zeros(2, cfg.num_classes, dtype=torch.long, device=device)
             loop_fwd_vram_mb = 0.0
             loop_bwd_vram_mb = 0.0
 
@@ -970,7 +1016,8 @@ def run_stage1_training(
                     seg_u8_gpu=seg_u8_gpu,
                     batch_size=cur_batch_size,
                     cfg=cfg,
-                    amp_enabled=amp_enabled
+                    amp_enabled=amp_enabled,
+                    dice_counts=loop_dice_counts
                 )
 
                 loop_recon_loss += mean_recon
@@ -1008,6 +1055,8 @@ def run_stage1_training(
             last_mean_cls = loop_cls_loss / num_train
             last_mean_reg = loop_reg_loss / num_train
             last_total_inner = last_mean_recon + last_mean_cls + last_mean_reg
+            # Dice of the inner steps' predictions on their voxel batches, over all subjects of the loop
+            _, loop_dice_all, loop_dice_fg = dice_from_count_tensor(loop_dice_counts)
 
             is_ckpt_loop = is_power_of_two_checkpoint(
                 loop_idx, cfg.min_checkpoint_loop, cfg.max_dataset_loops
@@ -1024,6 +1073,8 @@ def run_stage1_training(
                 "focal_cls_loss": last_mean_cls,
                 "reg_loss": last_mean_reg,
                 "total_inner_loss": last_total_inner,
+                "batch_dice_all": loop_dice_all,
+                "batch_dice_fg": loop_dice_fg,
                 "fwd_peak_vram_mb": round(loop_fwd_vram_mb, 2),
                 "bwd_peak_vram_mb": round(loop_bwd_vram_mb, 2),
                 "reserved_vram_mb": round(loop_reserved_vram_mb, 2),
@@ -1048,6 +1099,7 @@ def run_stage1_training(
                 f"Opt Time: {cumulative_opt_time:.1f}s (+{loop_elapsed:.2f}s) | "
                 f"Recon: {last_mean_recon:.4f} | "
                 f"Focal: {last_mean_cls:.4f} | "
+                f"Dice FG: {loop_dice_fg:.4f} | "
                 f"Reg: {last_mean_reg:.2e} | "
                 f"VRAM (Fwd/Bwd): {loop_fwd_vram_mb:.0f}/{loop_bwd_vram_mb:.0f} MB"
             )

@@ -134,7 +134,9 @@ class Stage3Config:
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_stage1_dirs: bool = False     # If True, skips Stage 1 folders that already have Phase 3 CSVs
 
-    # Weights & Biases: metrics under "<eval_split>/", middle slices under "<eval_split>_images/"
+    # Weights & Biases: metrics under "<eval_split>/", middle slices under "<eval_split>_images/" (one panel per
+    # Stage 1 checkpoint, slider over T_f) and "<eval_split>_progress/" (one panel per subject at the largest T_f,
+    # slider over Stage 1 checkpoints)
     wandb_project: str = DEFAULT_WANDB_PROJECT
     wandb_entity: Optional[str] = None
     wandb_mode: str = "online"                  # "online", "offline" or "disabled"
@@ -814,7 +816,8 @@ def evaluate_single_stage1_directory(
         specific_stage2a_ckpt (Optional[str]): Optional filter for a specific Stage 2A stem.
         specific_stage2b_ckpt (Optional[str]): Optional filter for a specific Stage 2B checkpoint filename.
         wandb_run (Any): W&B run that receives the middle-slice images of the first
-            `cfg.wandb_image_subjects` subjects under `<eval_split>_images/`, or None.
+            `cfg.wandb_image_subjects` subjects under `<eval_split>_images/` (every T_f) and
+            `<eval_split>_progress/` (largest T_f, against stage1_dataset_loops), or None.
 
     Returns:
         List[Dict[str, Any]]: Per-subject evaluation records across all (2A, 2B, val_subject) combinations
@@ -1120,19 +1123,26 @@ def evaluate_single_stage1_directory(
                     last_head = heads_at_step[-1]
                     _, last_dice_fg, _ = head_dice_list[-1]
                     image_key = f"{cfg.eval_split}_images/{subj.subject_id}/stage1_loop_{s1_loops:04d}"
+                    image_grid = middle_slice_grid(gt_img_np, recon_vol_np, gt_seg_np, pred_seg_vol_np)
+                    image_caption = (
+                        f"{subj.subject_id} | T_o={s1_loops} | T_f={step_idx} | "
+                        f"head loop {last_head.s2b_head_loops} | PSNR {full_psnr_db:.2f} dB | "
+                        f"Dice FG {last_dice_fg:.4f}. Rows: input, reconstruction, true labels "
+                        f"over input, predicted labels over input. Columns: middle slice along "
+                        f"axis 0, 1, 2."
+                    )
                     wandb_run.log({
                         "stage2a_fit_steps": step_idx,
-                        image_key: wandb.Image(
-                            middle_slice_grid(gt_img_np, recon_vol_np, gt_seg_np, pred_seg_vol_np),
-                            caption=(
-                                f"{subj.subject_id} | T_o={s1_loops} | T_f={step_idx} | "
-                                f"head loop {last_head.s2b_head_loops} | PSNR {full_psnr_db:.2f} dB | "
-                                f"Dice FG {last_dice_fg:.4f}. Rows: input, reconstruction, true labels "
-                                f"over input, predicted labels over input. Columns: middle slice along "
-                                f"axis 0, 1, 2."
-                            ),
-                        ),
+                        image_key: wandb.Image(image_grid, caption=image_caption),
                     })
+                    if step_idx == max_required_step:
+                        # Training progress: the same subject at the largest T_f, one entry per Stage 1 checkpoint
+                        wandb_run.log({
+                            "stage1_dataset_loops": s1_loops,
+                            f"{cfg.eval_split}_progress/{subj.subject_id}": wandb.Image(
+                                image_grid, caption=image_caption
+                            ),
+                        })
 
                 if should_vis_subj and recon_vol_np is not None and pred_seg_vol_np is not None:
                     last_h = heads_at_step[-1]
@@ -1273,7 +1283,7 @@ def run_stage3_evaluation_pipeline(
             "stage1_checkpoints": [d.name for d in s1_dirs],
             "run_dir": str(run_dir),
         },
-        step_metrics={"stage1_dataset_loops": [split], "stage2a_fit_steps": [f"{split}_images"]},
+        step_metrics={"stage1_dataset_loops": [split, f"{split}_progress"], "stage2a_fit_steps": [f"{split}_images"]},
     )
     interrupted = False
 

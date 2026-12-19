@@ -23,7 +23,11 @@ W&B (one run per invocation):
                                    (sep_dice_*: the separate head trained longest; every head is in the table)
     <split>_images/<subject>/...   middle slices along the 3 axes for the first wandb_image_subjects subjects,
                                    against fit_steps: input, reconstruction, true and predicted labels over the input
-                                   (epoch_XXXX: joint head, epoch_XXXX_separate: separate head trained longest)
+                                   (epoch_XXXX: joint head, epoch_XXXX_separate: separate head trained longest);
+                                   one panel per checkpoint, the slider moving through the fitting steps
+    <split>_progress/<subject>     the same images at the last fitting step, against train_epoch: one panel per
+                                   subject, the slider moving through the training checkpoints (<subject>_separate:
+                                   separate head trained longest)
     <split>_tables/checkpoint_summary
 """
 
@@ -267,24 +271,31 @@ def evaluate_checkpoint(
             if log_images:
                 rows_text = ("Rows: input, reconstruction, true labels over input, predicted labels over input. "
                              "Columns: middle slice along axis 0, 1, 2.")
-                images = {
-                    f"{split}_images/{subj.subject_id}/epoch_{epoch:04d}": wandb.Image(
-                        middle_slice_grid(gt_img, res["recon_vol"], gt_seg, res["pred_seg_vol"]),
-                        caption=(f"{subj.subject_id} | epoch {epoch} | fit step {step} | joint {seg_head_kind} head | "
-                                 f"PSNR {res['full_vol_psnr_db']:.2f} dB | Dice FG {res['full_vol_dice_fg']:.4f}. "
-                                 + rows_text),
-                    ),
-                }
+                # (grid, caption) per name suffix: "" for the joint head, "_separate" for the separate head
+                grids = {"": (
+                    middle_slice_grid(gt_img, res["recon_vol"], gt_seg, res["pred_seg_vol"]),
+                    f"{subj.subject_id} | epoch {epoch} | fit step {step} | joint {seg_head_kind} head | "
+                    f"PSNR {res['full_vol_psnr_db']:.2f} dB | Dice FG {res['full_vol_dice_fg']:.4f}. " + rows_text,
+                )}
                 if heads_now:
                     loops = max(heads_now)
                     sep = res["extra_heads"][f"loop{loops:04d}"]
-                    images[f"{split}_images/{subj.subject_id}/epoch_{epoch:04d}_separate"] = wandb.Image(
+                    grids["_separate"] = (
                         middle_slice_grid(gt_img, res["recon_vol"], gt_seg, sep["pred_seg_vol"]),
-                        caption=(f"{subj.subject_id} | epoch {epoch} | fit step {step} | separate {seg_head_kind} "
-                                 f"head (trained {loops} passes on {step}-step features) | "
-                                 f"Dice FG {sep['full_vol_dice_fg']:.4f}. " + rows_text),
+                        f"{subj.subject_id} | epoch {epoch} | fit step {step} | separate {seg_head_kind} "
+                        f"head (trained {loops} passes on {step}-step features) | "
+                        f"Dice FG {sep['full_vol_dice_fg']:.4f}. " + rows_text,
                     )
-                wandb_run.log({"fit_steps": step, **images})
+                wandb_run.log({"fit_steps": step, **{
+                    f"{split}_images/{subj.subject_id}/epoch_{epoch:04d}{suffix}": wandb.Image(grid, caption=caption)
+                    for suffix, (grid, caption) in grids.items()
+                }})
+                if step == eval_steps[-1]:
+                    # Training progress: the same subject at the last fitting step, one entry per checkpoint
+                    wandb_run.log({"train_epoch": epoch, **{
+                        f"{split}_progress/{subj.subject_id}{suffix}": wandb.Image(grid, caption=caption)
+                        for suffix, (grid, caption) in grids.items()
+                    }})
 
         fit_latents(
             decoder, img_u8.unsqueeze(0), coords_grid,
@@ -358,7 +369,7 @@ def run_evaluation(
         name=f"eval-{split}",
         config={**asdict(cfg), "num_eval_subjects": len(cached), "checkpoints": [p.name for p in ckpt_paths],
                 "train_config": tcfg, "run_dir": str(run_dir)},
-        step_metrics={"train_epoch": [split], "fit_steps": [f"{split}_images"]},
+        step_metrics={"train_epoch": [split, f"{split}_progress"], "fit_steps": [f"{split}_images"]},
         tags=("nisf",),
     )
     if records:

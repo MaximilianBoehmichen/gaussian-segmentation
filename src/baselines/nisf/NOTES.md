@@ -109,7 +109,9 @@ W&B project: `gaussian-segmentation-nisf`, group `cf_<CF>-<RUN>`.
 - Separate heads: one run per (checkpoint, T_f), `train/*` against `head_loop`.
 - Validation: `val/dice_fg_tfXXXX` etc. (joint head) and `val/sep_dice_fg_tfXXXX` etc. (separate head trained longest) against
   `train_epoch`; middle slices along the 3 axes under `val_images/<subject>/epoch_XXXX` (and `epoch_XXXX_separate`)
-  against `fit_steps`; the summary table under `val_tables/`.
+  against `fit_steps`, one panel per checkpoint with a slider over the fitting steps; the same images at the last
+  fitting step under `val_progress/<subject>` (and `<subject>_separate`) against `train_epoch`, one panel per subject
+  with a slider over the training checkpoints (added 2026-12-19); the summary table under `val_tables/`.
 
 ## Not known yet
 
