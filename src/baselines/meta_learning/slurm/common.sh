@@ -5,7 +5,7 @@
 #   CF           compression factor (default 10, i.e. 10% of the voxel count as SIREN weights)
 #   CONDA_ENV    Conda environment (default gaussprior: torch 2.11+cu128, nibabel, pandas, wandb, ...)
 #   DATA_ROOT    OASIS_L2R folder with train/ val/ test/
-#   OUT_ROOT     MetaSeg output root
+#   OUT_ROOT     output root (default OASIS_METASEG; the NISF jobs set OASIS_NISF before sourcing this)
 #   WB_MODE      W&B mode: auto (default: online if api.wandb.ai is reachable, else offline), online,
 #                offline or disabled. Offline runs are in <run>/wandb/: upload them with `wandb sync`.
 #   DRY_RUN=1    print the python commands instead of running them

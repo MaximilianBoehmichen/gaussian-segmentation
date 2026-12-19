@@ -1,5 +1,5 @@
 """
-Weights & Biases logging shared by the MetaSeg baseline stages.
+Weights & Biases logging shared by the INR baselines (MetaSeg stages, NISF).
 
 Every stage opens its own W&B run. All runs of one MetaSeg run directory (`<output>/cf_<X>/<timestamp>`)
 share a W&B group, so all stages of one experiment are listed together, and `job_type` names the stage.
@@ -71,6 +71,7 @@ def init_run(
         config: Mapping[str, Any],
         step_metrics: Mapping[str, Sequence[str]],
         run_id: Optional[str] = None,
+        tags: Sequence[str] = ("metaseg",),
 ) -> Any:
     """
     Starts the W&B run of one stage (a no-op run when `cfg.wandb_mode == "disabled"`).
@@ -83,6 +84,7 @@ def init_run(
         config (Mapping[str, Any]): Hyperparameters to store with the run.
         step_metrics (Mapping[str, Sequence[str]]): x-axis key -> key prefixes plotted against it.
         run_id (Optional[str]): Fixed run id, to continue the same W&B run when the stage is resumed.
+        tags (Sequence[str]): W&B tags of the run (the baseline's name).
 
     Returns:
         Any: The W&B run.
@@ -97,7 +99,7 @@ def init_run(
         group=run_group(run_dir),
         job_type=job_type,
         name=name,
-        tags=["metaseg"],
+        tags=list(tags),
         config=_plain(dict(config)),
         id=re.sub(r"[^A-Za-z0-9_.-]", "-", run_id) if run_id is not None else None,
         resume="allow" if run_id is not None else None,
@@ -243,18 +245,19 @@ def middle_slice_grid(
     return np.concatenate(pieces, axis=0)
 
 
-def add_wandb_arguments(parser: Any) -> None:
+def add_wandb_arguments(parser: Any, default_project: str = DEFAULT_WANDB_PROJECT) -> None:
     """
     Adds the W&B flags, named like the Stage config fields they override.
 
     Args:
         parser (argparse.ArgumentParser): The stage's argument parser.
+        default_project (str): The project the script's config uses by default (for the help text).
     """
     parser.add_argument(
         "--wandb_project",
         type=str,
         default=None,
-        help=f"W&B project (default {DEFAULT_WANDB_PROJECT})."
+        help=f"W&B project (default {default_project})."
     )
     parser.add_argument(
         "--wandb_entity",
