@@ -696,18 +696,31 @@ def run_stage1_training(
         output_dir: Path,
         cfg: Stage1Config,
         device: torch.device,
-        resume_from: Optional[Path] = None
+        resume_from: Optional[Path] = None,
+        run_name: Optional[str] = None
 ) -> None:
     """
     Executes Stage 1 Meta-Learning inside `<output_dir>/cf_<X>/<timestamp>/phase1/`,
     logging metrics and VRAM usage to CSV every epoch and saving `.pth` checkpoints at
     powers of two (0, 1, 2, 4, 8, 16, ..., 1024).
 
+    `run_name` replaces the timestamp as the run folder name, so a job script knows the
+    folder in advance (it refuses a folder that already has Stage 1 checkpoints).
     When resuming, training continues inside the run directory of `resume_from` (and
-    `output_dir` is ignored), so the checkpoints of one run stay in one folder.
+    `output_dir` and `run_name` are ignored), so the checkpoints of one run stay in one folder.
     """
     if not (0.0 < cfg.sample_prop <= 1.0):
         raise ValueError(f"sample_prop must satisfy 0 < sample_prop <= 1.0, got {cfg.sample_prop}")
+
+    run_timestamp = run_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = output_dir / f"cf_{cfg.compression_factor:g}" / run_timestamp
+
+    # Checked before loading the data, so a wrong --run_name fails right away
+    if resume_from is None and any((run_dir / "phase1" / "checkpoints").glob("stage1_loop_*.pth")):
+        raise FileExistsError(
+            f"{run_dir} already has Stage 1 checkpoints: continue it with --resume_from "
+            f"{run_dir / 'phase1' / 'stage1_latest.pth'} or pick another --run_name."
+        )
 
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -759,9 +772,6 @@ def run_stage1_training(
     outer_steps = 0
     cumulative_opt_time = 0.0
     metrics_history: List[Dict[str, Any]] = []
-
-    run_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = output_dir / f"cf_{cfg.compression_factor:g}" / run_timestamp
 
     if resume_from is not None:
         if not resume_from.exists():
@@ -1184,6 +1194,13 @@ if __name__ == '__main__':
         help="Optional path to a Stage 1 .pth checkpoint to resume training. Training continues "
              "in that checkpoint's run folder (<run>/phase1/), --output_path is then ignored."
     )
+    parser.add_argument(
+        "--run_name",
+        type=str,
+        default=None,
+        help="Run folder name instead of the start timestamp: <output_path>/cf_<X>/<run_name>/. "
+             "Lets a job script know the folder in advance; ignored with --resume_from."
+    )
 
     add_wandb_arguments(parser)
 
@@ -1205,4 +1222,6 @@ if __name__ == '__main__':
     stage1_cfg = Stage1Config(**cfg_overrides)
 
     resume_ckpt = Path(args.resume_from) if args.resume_from is not None else None
-    run_stage1_training(dataset_path, output_path, stage1_cfg, device, resume_from=resume_ckpt)
+    run_stage1_training(
+        dataset_path, output_path, stage1_cfg, device, resume_from=resume_ckpt, run_name=args.run_name
+    )

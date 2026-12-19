@@ -1,0 +1,3 @@
+# SLURM job logs (the folder must exist before sbatch writes to it)
+*
+!.gitignore

@@ -16,6 +16,24 @@ fit + PSNR / Dice) → `create_phase2_plots.py`, `create_phase3_plots.py`.
   (`num_classes = 5`, same as the GNN). Background is about 80% of each volume.
 - Outputs: `/vol/miltank/projects/L2R/projects/OASIS_METASEG/cf_<compression>/<timestamp>/`
 
+## Running on the cluster
+
+SLURM jobs are in `slurm/`. Submit them from the repository root (clone:
+`~/Documents/Projects/gaussian-segmentation`).
+
+- `bash src/baselines/meta_learning/slurm/submit.sh full_v1` submits training, and validation
+  after it succeeds. Separately: `RUN=full_v1 sbatch src/baselines/meta_learning/slurm/train.sbatch`,
+  then the same with `val.sbatch`.
+- `train.sbatch`: Stage 1 → 2A → 2B in `<OUT_ROOT>/cf_<CF>/<RUN>/`. Resubmitting the same `RUN`
+  continues: Stage 1 resumes, Stage 2A / 2B skip finished checkpoints.
+- `val.sbatch`: Phase 3 on the 20 validation subjects, then the plots.
+- Conda env `gaussprior` (torch 2.11 + CUDA 12.8, same as the local `gs`). `ugurlu` also has
+  every package (`CONDA_ENV=ugurlu`).
+- One GPU with ≥ 40 GB (A40, A6000, RTX 8000, A100). This and the wall times are guesses: lower
+  them once the VRAM and time columns of the first run's CSV logs are known.
+- Logs: `src/baselines/meta_learning/slurm/logs/`. `DRY_RUN=1` prints the commands without
+  running them.
+
 ## Weights & Biases
 
 All four stages log to the W&B project `gaussian-segmentation-metaseg` (`wandb_logging.py`).
@@ -81,3 +99,5 @@ and run `wandb sync` later.
   - With the defaults (6 saved steps, float16, ~1.4 MB per subject and step), that's about 3.3 GB
     of RAM per Stage 1 checkpoint with ~394 subjects.
   - If the job dies before the end, that checkpoint's Stage 2A work is lost.
+- `phase3.py` writes to `<run>/phase3/` for every split, so a run with `--eval_split test`
+  overwrites the validation CSVs (copy them first).
