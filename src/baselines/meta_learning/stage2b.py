@@ -20,6 +20,8 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row
+
 torch.set_float32_matmul_precision('high')
 
 
@@ -46,6 +48,11 @@ class Stage2BConfig:
     pin_cached_memory: bool = True              # Pin uint8 segmentation tensors in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_checkpoints: bool = True      # Skip Stage 2A checkpoints whose Phase 2B outputs are already complete
+
+    # Weights & Biases (one W&B run per Stage 2A checkpoint)
+    wandb_project: str = DEFAULT_WANDB_PROJECT
+    wandb_entity: Optional[str] = None
+    wandb_mode: str = "online"                  # "online", "offline" or "disabled"
 
 
 @dataclass
@@ -633,6 +640,24 @@ def process_single_stage2a_checkpoint(
         f"\n--- Running Phase 2B for [{s1_stem} | {s2a_stem} (T_f={s2a_fit_steps}, PSNR={s2a_full_psnr:.2f} dB)] ---"
     )
 
+    wandb_run = init_run(
+        cfg,
+        s2a_out_dir.parent.parent,
+        job_type="stage2b",
+        name=f"stage2b-{s1_stem}-{s2a_stem}",
+        config={
+            **asdict(cfg),
+            "stage1_checkpoint": s1_stem,
+            "stage1_dataset_loops": s1_loops,
+            "stage2a_checkpoint": s2a_stem,
+            "stage2a_fit_steps": s2a_fit_steps,
+            "stage2a_full_psnr_db": s2a_full_psnr,
+            "num_train_subjects": len(active_subject_ids),
+            "run_dir": str(s2a_out_dir.parent.parent),
+        },
+        step_metrics={"head_loop": ["train"]},
+    )
+
     metrics_history: List[Dict[str, Any]] = []
     summary_ckpt_rows: List[Dict[str, Any]] = []
     cumulative_s2b_time = 0.0
@@ -808,6 +833,17 @@ def process_single_stage2a_checkpoint(
 
         # Flush CSV after every single loop
         flush_metrics_csv(csv_log_path, metrics_history)
+        log_row(
+            wandb_run,
+            row_dict,
+            step_key="head_loop",
+            prefix="train",
+            exclude=(
+                "stage1_dataset_loops", "stage1_outer_steps", "stage1_opt_time_sec",
+                "stage2a_fit_steps", "stage2a_opt_time_sec", "stage2a_full_psnr_db",
+                "compression_factor", "sample_prop",
+            ),
+        )
 
         if is_ckpt_loop:
             # Restore Stage 1 shared initialization theta^* so saved model_state_dict has [theta^*, phi^*]
@@ -856,6 +892,8 @@ def process_single_stage2a_checkpoint(
                 f"Focal: {mean_focal:.4f} | Batch Dice (All/FG): {mean_b_dice_all:.4f}/{mean_b_dice_fg:.4f} | "
                 f"Opt Time: {cumulative_s2b_time:.1f}s | VRAM (Fwd/Bwd): {loop_fwd_vram_mb:.0f}/{loop_bwd_vram_mb:.0f} MB"
             )
+
+    wandb_run.finish()
 
     return summary_ckpt_rows
 
@@ -1059,7 +1097,7 @@ if __name__ == '__main__':
         "--min_checkpoint_loop",
         type=int,
         default=None,
-        help="Minimum power-of-2 loop to save checkpoints (overrides Stage2BConfig.min_checkpoint_loop, default 2)."
+        help="Minimum power-of-2 loop to save checkpoints (overrides Stage2BConfig.min_checkpoint_loop, default 0)."
     )
     parser.add_argument(
         "--head_lr",
@@ -1079,6 +1117,8 @@ if __name__ == '__main__':
         default=None,
         help="Skip Stage 2A checkpoints whose Phase 2B outputs are already complete."
     )
+
+    add_wandb_arguments(parser)
 
     args = parser.parse_args()
 

@@ -14,17 +14,17 @@ In the MetaSeg framework, Stage 3 executes test-time inference ("Fit Pixels, Get
      and passed through the frozen segmentation head g_{phi^*} (optimized in Stage 2B) in a
      single feed-forward operation to decode per-voxel segmentation labels[cite: 3, 4].
 
-Evaluating all configurations across:
-  - 9 Stage 1 meta-learning loops (T_o in {4, 8, ..., 1024})[cite: 4, 5],
-  - 8 Stage 2A pixel-fitting horizons (T_f in {2, 4, ..., 256})[cite: 4, 5],
-  - 7 Stage 2B head training loops (E_head in {2, 4, ..., 128}), and
+Evaluating all configurations across (default checkpoint schedules):
+  - 6 Stage 1 meta-learning loops (T_o in {0, 4, 8, 16, 32, 64}; T_o = 0 is the no-meta-learning reference)[cite: 4, 5],
+  - 6 Stage 2A pixel-fitting horizons (T_f in {8, 16, ..., 256})[cite: 4, 5],
+  - 8 Stage 2B head training loops (E_head in {1, 2, 4, ..., 128}), and
   - N_val evaluation subjects,
-presents a naive combinatorial complexity of 9 * 8 * 7 * N_val = 504 * N_val independent
+presents a naive combinatorial complexity of 6 * 6 * 8 * N_val = 288 * N_val independent
 test-time optimizations and full-volume reconstructions.
 
 2. CORE SYSTEMS & ALGORITHMIC OPTIMIZATIONS
 -------------------------------------------
-This script reduces that computational burden by ~56x without altering the mathematical
+This script reduces that computational burden by ~48x without altering the mathematical
 formulation of the model or evaluations through two key optimizations:
 
   A. Unified Trajectory Sharing per (Stage 1 Checkpoint, Subject):
@@ -34,9 +34,9 @@ formulation of the model or evaluations through two key optimizations:
      pixel-fitting trajectories for every head is redundant[cite: 4].
      Instead, for each validation subject and Stage 1 checkpoint, the script executes
      EXACTLY ONE continuous 256-step fitting trajectory starting from theta^*. As this
-     trajectory reaches power-of-two steps (T_f in {2, 4, ..., 256}), the current state
+     trajectory reaches power-of-two steps (T_f in {8, 16, ..., 256}), the current state
      is evaluated against the heads trained for that specific T_f horizon[cite: 4, 5].
-     This also guarantees that all Stage 2B head variants (loops 2..128) are evaluated
+     This also guarantees that all Stage 2B head variants (loops 1..128) are evaluated
      on identical fine-tuned penultimate features, eliminating stochastic mini-batch
      variance when comparing head training durations.
 
@@ -46,10 +46,10 @@ formulation of the model or evaluations through two key optimizations:
        - The 5-layer SIREN backbone features `feats = f_theta(coords)` and reconstructed
          intensities `pred = recon_out(feats)` are computed ONCE.
        - While `feats` resides in GPU cache/VRAM, it is sequentially passed through all
-         loaded Phase 2B segmentation heads (E_head in {2, ..., 128}) for that T_f.
+         loaded Phase 2B segmentation heads (E_head in {1, ..., 128}) for that T_f.
        - Intersections and cardinalities for all classes and all heads are accumulated
          in parallel before discarding chunk activations.
-     This avoids re-evaluating the 5 SIREN layers 7 separate times per chunk.
+     This avoids re-evaluating the 5 SIREN layers 8 separate times per chunk.
 
 3. MEMORY MANAGEMENT & NUMERICAL STABILITY
 ------------------------------------------
@@ -97,7 +97,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import tqdm
+import wandb
 import yaml
+
+from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, middle_slice_grid
 
 torch.set_float32_matmul_precision('high')
 
@@ -130,6 +133,12 @@ class Stage3Config:
     pin_cached_memory: bool = True              # Pin uint8 validation volumes/masks in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_stage1_dirs: bool = False     # If True, skips Stage 1 folders that already have Phase 3 CSVs
+
+    # Weights & Biases: metrics under "<eval_split>/", middle slices under "<eval_split>_images/"
+    wandb_project: str = DEFAULT_WANDB_PROJECT
+    wandb_entity: Optional[str] = None
+    wandb_mode: str = "online"                  # "online", "offline" or "disabled"
+    wandb_image_subjects: int = 2               # First N evaluation subjects whose middle slices are logged (0 = none)
 
 
 @dataclass
@@ -787,7 +796,8 @@ def evaluate_single_stage1_directory(
     cfg: Stage3Config,
     device: torch.device,
     specific_stage2a_ckpt: Optional[str] = None,
-    specific_stage2b_ckpt: Optional[str] = None
+    specific_stage2b_ckpt: Optional[str] = None,
+    wandb_run: Any = None
 ) -> List[Dict[str, Any]]:
     """
     Loads all Phase 2B checkpoints under `<run_dir>/phase2/<s1_stem>/stage2b/`, groups their
@@ -803,6 +813,8 @@ def evaluate_single_stage1_directory(
         device (torch.device): Target compute device.
         specific_stage2a_ckpt (Optional[str]): Optional filter for a specific Stage 2A stem.
         specific_stage2b_ckpt (Optional[str]): Optional filter for a specific Stage 2B checkpoint filename.
+        wandb_run (Any): W&B run that receives the middle-slice images of the first
+            `cfg.wandb_image_subjects` subjects under `<eval_split>_images/`, or None.
 
     Returns:
         List[Dict[str, Any]]: Per-subject evaluation records across all (2A, 2B, val_subject) combinations
@@ -994,6 +1006,12 @@ def evaluate_single_stage1_directory(
         should_vis_subj = cfg.enable_visualization and (
             cfg.max_vis_subjects < 0 or subj_idx < cfg.max_vis_subjects
         )
+        log_images_subj = (
+            wandb_run is not None and cfg.wandb_mode != "disabled" and subj_idx < cfg.wandb_image_subjects
+        )
+        if log_images_subj:
+            gt_img_np = subj.img_uint8.view(*subj.spatial_shape).numpy().astype(np.float32) * (1.0 / 255.0)
+            gt_seg_np = subj.seg_uint8.view(*subj.spatial_shape).numpy()
 
         for step_idx in tqdm.tqdm(range(1, max_required_step + 1), desc=f"Fine-tuning subj {subj_idx}:"):
             t_step_start = time.perf_counter()
@@ -1055,7 +1073,7 @@ def evaluate_single_stage1_directory(
                         num_classes=num_classes,
                         amp_enabled=amp_enabled,
                         chunk_size=cfg.recon_chunk_size,
-                        return_volumes_for_last_head=should_vis_subj
+                        return_volumes_for_last_head=should_vis_subj or log_images_subj
                     )
                 )
 
@@ -1098,6 +1116,24 @@ def evaluate_single_stage1_directory(
                     record["sample_prop"] = sample_prop
                     eval_records.append(record)
 
+                if log_images_subj and recon_vol_np is not None and pred_seg_vol_np is not None:
+                    last_head = heads_at_step[-1]
+                    _, last_dice_fg, _ = head_dice_list[-1]
+                    image_key = f"{cfg.eval_split}_images/{subj.subject_id}/stage1_loop_{s1_loops:04d}"
+                    wandb_run.log({
+                        "stage2a_fit_steps": step_idx,
+                        image_key: wandb.Image(
+                            middle_slice_grid(gt_img_np, recon_vol_np, gt_seg_np, pred_seg_vol_np),
+                            caption=(
+                                f"{subj.subject_id} | T_o={s1_loops} | T_f={step_idx} | "
+                                f"head loop {last_head.s2b_head_loops} | PSNR {full_psnr_db:.2f} dB | "
+                                f"Dice FG {last_dice_fg:.4f}. Rows: input, reconstruction, true labels "
+                                f"over input, predicted labels over input. Columns: middle slice along "
+                                f"axis 0, 1, 2."
+                            ),
+                        ),
+                    })
+
                 if should_vis_subj and recon_vol_np is not None and pred_seg_vol_np is not None:
                     last_h = heads_at_step[-1]
                     last_d_all, last_d_fg, _ = head_dice_list[-1]
@@ -1131,6 +1167,30 @@ def evaluate_single_stage1_directory(
     )
 
     return eval_records
+
+
+def log_stage1_eval_metrics(wandb_run: Any, df_summary: pd.DataFrame, split: str) -> None:
+    """
+    Logs the evaluation metrics of Stage 1 checkpoints under `<split>/`, against `stage1_dataset_loops`.
+
+    For every test-time fitting horizon T_f it logs the head trained the longest, so these curves
+    involve no head selection on the evaluation split (the full grid goes to the summary table).
+
+    Args:
+        wandb_run (Any): The W&B run.
+        df_summary (pd.DataFrame): Output of `build_summary_dataframe`.
+        split (str): The evaluated split, e.g. "val".
+    """
+    for s1_loops, df_s1 in df_summary.groupby("stage1_dataset_loops", sort=True):
+        values: Dict[str, Any] = {"stage1_dataset_loops": int(s1_loops)}
+
+        for fit_steps, df_tf in df_s1.groupby("stage2a_fit_steps", sort=True):
+            row = df_tf.loc[df_tf["stage2b_head_loops"].idxmax()]
+            values[f"{split}/dice_fg_tf{int(fit_steps):03d}"] = float(row["mean_full_vol_dice_fg"])
+            values[f"{split}/dice_all_tf{int(fit_steps):03d}"] = float(row["mean_full_vol_dice_all"])
+            values[f"{split}/psnr_db_tf{int(fit_steps):03d}"] = float(row["mean_full_vol_psnr_db"])
+
+        wandb_run.log(values)
 
 
 def run_stage3_evaluation_pipeline(
@@ -1201,6 +1261,22 @@ def run_stage3_evaluation_pipeline(
     with open(config_file_path, "w") as f:
         yaml.dump(asdict(cfg), f, default_flow_style=False)
 
+    split = cfg.eval_split
+    wandb_run = init_run(
+        cfg,
+        run_dir,
+        job_type="phase3",
+        name=f"phase3-{split}",
+        config={
+            **asdict(cfg),
+            "num_eval_subjects": len(cached_val),
+            "stage1_checkpoints": [d.name for d in s1_dirs],
+            "run_dir": str(run_dir),
+        },
+        step_metrics={"stage1_dataset_loops": [split], "stage2a_fit_steps": [f"{split}_images"]},
+    )
+    interrupted = False
+
     print("==================================================================")
     print(f"Phase 3 Test-Time Inference & Full-Volume Evaluation Configuration")
     print(f"Run Root Directory         : {run_dir}")
@@ -1231,9 +1307,17 @@ def run_stage3_evaluation_pipeline(
                 cfg=cfg,
                 device=device,
                 specific_stage2a_ckpt=specific_stage2a_ckpt,
-                specific_stage2b_ckpt=specific_stage2b_ckpt
+                specific_stage2b_ckpt=specific_stage2b_ckpt,
+                wandb_run=wandb_run
             )
             master_eval_records.extend(s1_records)
+
+            if s1_records:
+                log_stage1_eval_metrics(
+                    wandb_run,
+                    build_summary_dataframe(pd.DataFrame(s1_records), num_classes=cfg.num_classes),
+                    split,
+                )
 
             if master_eval_records:
                 df_master = pd.DataFrame(master_eval_records)
@@ -1242,6 +1326,7 @@ def run_stage3_evaluation_pipeline(
                 df_master_sum.to_csv(master_sum_csv_path, index=False)
 
     except KeyboardInterrupt:
+        interrupted = True
         print("\nPhase 3 interrupted by user/signal. Flushing completed evaluations to master CSVs...")
         if master_eval_records:
             df_master = pd.DataFrame(master_eval_records)
@@ -1255,6 +1340,15 @@ def run_stage3_evaluation_pipeline(
         print(f"Master Per-Subject CSV : {master_subj_csv_path}")
         print(f"Master Summary CSV     : {master_sum_csv_path}")
         print("==================================================================")
+
+        # Full (T_o, T_f, head loop) grid as a table, for selection and comparison in the W&B UI
+        wandb_run.log({
+            f"{split}_tables/checkpoint_summary": wandb.Table(
+                dataframe=build_summary_dataframe(pd.DataFrame(master_eval_records), num_classes=cfg.num_classes)
+            )
+        })
+
+    wandb_run.finish(exit_code=1 if interrupted else 0)
 
 
 if __name__ == '__main__':
@@ -1340,6 +1434,14 @@ if __name__ == '__main__':
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Skip Stage 1 directories that already have completed Phase 3 CSV logs."
+    )
+
+    add_wandb_arguments(parser)
+    parser.add_argument(
+        "--wandb_image_subjects",
+        type=int,
+        default=None,
+        help="Number of evaluation subjects whose middle slices are logged to W&B (default 2, 0 = none)."
     )
 
     args = parser.parse_args()

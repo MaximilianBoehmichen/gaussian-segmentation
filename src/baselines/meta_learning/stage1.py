@@ -17,6 +17,8 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row, run_group
+
 torch.set_float32_matmul_precision('high')
 
 
@@ -35,9 +37,10 @@ class Stage1Config:
     num_hidden_layers: int = 5
     omega_0: float = 30.0
 
-    # Stage 1 Meta-learning loop settings (Powers of 2: 4, 8, 16, 32, 64, 128, 256, 512, 1024)
-    max_dataset_loops: int = 1024  # Number of full passes (epochs) over the training set
-    min_checkpoint_loop: int = 0  # Minimum power-of-2 loop index at which to start saving .pth files
+    # Stage 1 Meta-learning loop settings. Default checkpoints: 0, 4, 8, 16, 32, 64.
+    # The paper meta-trains for 10 epochs; 64 leaves room to see where it saturates.
+    max_dataset_loops: int = 64  # Number of full passes (epochs) over the training set
+    min_checkpoint_loop: int = 4  # Minimum power-of-2 loop index at which to start saving .pth files (loop 0 is always saved)
     inner_steps: int = 2  # T_i = 2 stochastic inner steps per subject
     inner_lr: float = 1e-4  # Adam LR for inner loop
     outer_lr: float = 1e-4  # AdamW LR for outer loop
@@ -59,6 +62,11 @@ class Stage1Config:
     pin_cached_memory: bool = True  # Pin uint8 tensors in CPU page-locked memory for fast DMA
     use_amp: bool = True  # Use bfloat16 autocast
 
+    # Weights & Biases
+    wandb_project: str = DEFAULT_WANDB_PROJECT
+    wandb_entity: Optional[str] = None
+    wandb_mode: str = "online"  # "online", "offline" or "disabled"
+
 
 @dataclass
 class CachedSubjectUint8:
@@ -71,20 +79,25 @@ class CachedSubjectUint8:
 
 def is_power_of_two_checkpoint(loop_idx: int, min_ckpt_loop: int, max_loops: int) -> bool:
     """
-    Determines whether `loop_idx` is a power-of-two checkpointing loop (e.g., 0, 1, 2, 4, 8, 16, ..., 1024)
+    Determines whether `loop_idx` is a power-of-two checkpointing loop (e.g., 0, 4, 8, 16, 32, 64)
     or the final loop of training.
+
+    Loop 0 (the initialization before any meta-learning) is always saved, regardless of
+    `min_ckpt_loop`, as the no-meta-learning reference.
 
     Args:
         loop_idx (int): Current 0-based dataset loop index (0 = pre-training).
-        min_ckpt_loop (int): Minimum loop index before saving begins (e.g., 0).
+        min_ckpt_loop (int): Minimum loop index (> 0) before saving begins (e.g., 4).
         max_loops (int): Maximum dataset loops configured for the run.
 
     Returns:
         bool: True if a `.pth` checkpoint should be saved on this loop.
     """
+    if loop_idx == 0:
+        return True
     if loop_idx < min_ckpt_loop:
         return False
-    if loop_idx == 0 or loop_idx == 1:
+    if loop_idx == 1:
         return True
     is_pow2 = (loop_idx & (loop_idx - 1)) == 0
     return is_pow2 or (loop_idx == max_loops)
@@ -661,6 +674,23 @@ def execute_stochastic_inner_steps(
     )
 
 
+def resolve_resume_run_dir(resume_from: Path) -> Optional[Path]:
+    """
+    Finds the run directory a Stage 1 checkpoint was saved in.
+
+    Args:
+        resume_from (Path): A checkpoint at `<run>/phase1/checkpoints/*.pth` or `<run>/phase1/stage1_latest.pth`.
+
+    Returns:
+        Optional[Path]: The `<run>` directory, or None if the checkpoint is not inside such a layout.
+    """
+    parent = resume_from.resolve().parent
+    if parent.name == "checkpoints":
+        parent = parent.parent
+
+    return parent.parent if parent.name == "phase1" else None
+
+
 def run_stage1_training(
         dataset_dir: Path,
         output_dir: Path,
@@ -672,6 +702,9 @@ def run_stage1_training(
     Executes Stage 1 Meta-Learning inside `<output_dir>/cf_<X>/<timestamp>/phase1/`,
     logging metrics and VRAM usage to CSV every epoch and saving `.pth` checkpoints at
     powers of two (0, 1, 2, 4, 8, 16, ..., 1024).
+
+    When resuming, training continues inside the run directory of `resume_from` (and
+    `output_dir` is ignored), so the checkpoints of one run stay in one folder.
     """
     if not (0.0 < cfg.sample_prop <= 1.0):
         raise ValueError(f"sample_prop must satisfy 0 < sample_prop <= 1.0, got {cfg.sample_prop}")
@@ -727,7 +760,13 @@ def run_stage1_training(
     cumulative_opt_time = 0.0
     metrics_history: List[Dict[str, Any]] = []
 
-    if resume_from is not None and resume_from.exists():
+    run_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = output_dir / f"cf_{cfg.compression_factor:g}" / run_timestamp
+
+    if resume_from is not None:
+        if not resume_from.exists():
+            raise FileNotFoundError(f"Stage 1 checkpoint to resume from does not exist: {resume_from}")
+
         ckpt = torch.load(resume_from, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state_dict"])
         outer_optimizer.load_state_dict(ckpt["outer_optimizer_state_dict"])
@@ -738,21 +777,58 @@ def run_stage1_training(
         print(f"Resumed from {resume_from} at loop {start_loop} "
               f"(Outer steps: {outer_steps}, Opt time: {cumulative_opt_time:.2f}s)")
 
-    run_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = output_dir / f"cf_{cfg.compression_factor:g}" / run_timestamp
+        # Continue in the original run folder, so all checkpoints of a run stay together
+        # for Stage 2A, which reads a single `<run>/phase1/checkpoints/` folder.
+        original_run_dir = resolve_resume_run_dir(resume_from)
+        if original_run_dir is not None:
+            run_dir = original_run_dir
+            run_timestamp = str(ckpt.get("run_timestamp", run_dir.name))
+        else:
+            print(f"Warning: {resume_from} is not inside a '<run>/phase1/' folder, "
+                  f"continuing in the new run folder {run_dir}.")
+
     phase1_dir = run_dir / "phase1"
     ckpt_dir = phase1_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     config_file_path = phase1_dir / "stage1_config.yml"
+    resume_history: List[Dict[str, str]] = []
+    if resume_from is not None and config_file_path.exists():
+        with open(config_file_path) as f:
+            resume_history = list((yaml.safe_load(f) or {}).get("resume_history", []))
+    if resume_from is not None:
+        resume_history.append({
+            "checkpoint": str(resume_from),
+            "resumed_at": datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+            "start_loop": start_loop,
+        })
+
     config_dict = asdict(cfg)
     config_dict["run_timestamp"] = run_timestamp
+    if resume_history:
+        config_dict["resume_history"] = resume_history
     config_dict["hidden_dim"] = hidden_dim
     config_dict["actual_theta_params"] = actual_theta_params
     config_dict["spatial_shape"] = list(spatial_shape)
     config_dict["train_subject_ids"] = train_subject_ids
     with open(config_file_path, "w") as f:
         yaml.dump(config_dict, f, default_flow_style=False)
+
+    # A fixed run id continues the same W&B run when this Stage 1 run is resumed
+    wandb_run = init_run(
+        cfg,
+        run_dir,
+        job_type="stage1",
+        name=f"stage1-{run_dir.name}",
+        config={
+            **{k: v for k, v in config_dict.items() if k != "train_subject_ids"},
+            "num_train_subjects": len(train_subject_ids),
+            "run_dir": str(run_dir),
+        },
+        step_metrics={"dataset_loops": ["train"]},
+        run_id=f"{run_group(run_dir)}-stage1",
+    )
+    interrupted = False
 
     latest_path = phase1_dir / "stage1_latest.pth"
     csv_log_path = phase1_dir / "stage1_metrics_log.csv"
@@ -948,6 +1024,13 @@ def run_stage1_training(
             })
 
             flush_metrics_csv(csv_log_path, metrics_history)
+            log_row(
+                wandb_run,
+                metrics_history[-1],
+                step_key="dataset_loops",
+                prefix="train",
+                exclude=("compression_factor", "hidden_dim", "sample_prop"),
+            )
 
             print(
                 f"Loop {loop_idx:04d}/{cfg.max_dataset_loops} | "
@@ -987,6 +1070,7 @@ def run_stage1_training(
                 )
 
     except KeyboardInterrupt:
+        interrupted = True
         print(f"\nInterrupted at loop {completed_loops}. Saving emergency checkpoint and CSV...")
         interrupted_filename = f"stage1_interrupted_loop_{completed_loops:04d}_steps_{outer_steps}.pth"
         interrupted_path = ckpt_dir / interrupted_filename
@@ -1017,6 +1101,8 @@ def run_stage1_training(
         )
         print(f"Saved interrupted checkpoint to: {interrupted_path}")
         print(f"Saved metrics CSV to           : {csv_log_path}")
+
+    wandb_run.finish(exit_code=1 if interrupted else 0)
 
 
 if __name__ == '__main__':
@@ -1058,13 +1144,14 @@ if __name__ == '__main__':
         "--max_dataset_loops",
         type=int,
         default=None,
-        help="Total number of training set loops to run (overrides Stage1Config.max_dataset_loops)."
+        help="Total number of training set loops to run (overrides Stage1Config.max_dataset_loops, default 64)."
     )
     parser.add_argument(
         "--min_checkpoint_loop",
         type=int,
         default=None,
-        help="Minimum power-of-2 loop index at which to start saving checkpoints (overrides Stage1Config.min_checkpoint_loop)."
+        help="Minimum power-of-2 loop index at which to start saving checkpoints; loop 0 is always saved "
+             "(overrides Stage1Config.min_checkpoint_loop, default 4)."
     )
     parser.add_argument(
         "--l2_reg_weight",
@@ -1094,8 +1181,11 @@ if __name__ == '__main__':
         "--resume_from",
         type=str,
         default=None,
-        help="Optional path to a Stage 1 .pth checkpoint to resume training."
+        help="Optional path to a Stage 1 .pth checkpoint to resume training. Training continues "
+             "in that checkpoint's run folder (<run>/phase1/), --output_path is then ignored."
     )
+
+    add_wandb_arguments(parser)
 
     args = parser.parse_args()
 

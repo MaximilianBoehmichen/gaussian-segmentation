@@ -19,6 +19,8 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row
+
 torch.set_float32_matmul_precision('high')
 
 
@@ -26,8 +28,8 @@ torch.set_float32_matmul_precision('high')
 class Stage2AConfig:
     """Configuration hyperparameters for Phase 2A (Scan-Specific Backbone Fitting)."""
     sample_prop: float = 0.25                    # Proportion of voxels (0 < x <= 1) sampled per fitting step
-    max_fit_steps: int = 256                    # Total pixel-fitting steps T_f (powers of 2: 2, 4, ..., 256)
-    min_checkpoint_step: int = 0                # Minimum power-of-2 step at which to save a Stage 2A checkpoint
+    max_fit_steps: int = 256                    # Total pixel-fitting steps T_f (saved at powers of 2: 8, 16, ..., 256)
+    min_checkpoint_step: int = 8                # Minimum power-of-2 step at which to save a Stage 2A checkpoint
     fit_lr: float = 1e-4                        # Adam learning rate for scan-specific f_theta fitting
     seed: int = 42
 
@@ -51,8 +53,13 @@ class Stage2AConfig:
     clip_percentile: float = 99.95              # Upper percentile clipping before uint8 quantization
     pin_cached_memory: bool = True              # Pin uint8 image tensors in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
-    save_fp16_theta: bool = False               # If True, stores per-subject theta_j^* in float16 to halve disk size
+    save_fp16_theta: bool = True                # If True, stores per-subject theta_j^* in float16 to halve RAM and disk size
     skip_existing_checkpoints: bool = True      # Skip Stage 1 checkpoints that already have a completed Phase 2A run
+
+    # Weights & Biases (one W&B run per Stage 1 checkpoint)
+    wandb_project: str = DEFAULT_WANDB_PROJECT
+    wandb_entity: Optional[str] = None
+    wandb_mode: str = "online"                  # "online", "offline" or "disabled"
 
 
 @dataclass
@@ -829,6 +836,21 @@ def process_single_stage1_checkpoint(
 
     t_ckpt_start = time.perf_counter()
 
+    wandb_run = init_run(
+        cfg,
+        phase2_root_dir.parent,
+        job_type="stage2a",
+        name=f"stage2a-{s1_stem}",
+        config={
+            **asdict(cfg),
+            "stage1_checkpoint": s1_stem,
+            "stage1_dataset_loops": int(s1_ckpt_data.get("dataset_loops", 0)),
+            "num_train_subjects": num_subjects,
+            "run_dir": str(phase2_root_dir.parent),
+        },
+        step_metrics={"subject": ["subjects"], "fit_step": ["train"]},
+    )
+
     for subj_idx, subj in enumerate(
         tqdm.tqdm(cached_train, desc=f"Phase 2A [{s1_stem}] Subjects")
     ):
@@ -891,6 +913,21 @@ def process_single_stage1_checkpoint(
                 "reg_loss": float(r_losses[s_step - 1]),
                 "cumulative_subj_opt_time_sec": round(float(np.sum(s_times[:s_step])), 4),
             })
+
+        # Live progress: one point per fitted subject, at the last saved fitting step
+        final_mse = float(u_mses[checkpoint_steps[-1] - 1])
+        log_row(
+            wandb_run,
+            {
+                "subject": subj_idx + 1,
+                "final_full_vol_psnr_db": subj_full_psnrs[checkpoint_steps[-1]],
+                "final_batch_psnr_db": 10.0 * math.log10(1.0 / final_mse) if final_mse > 0.0 else 100.0,
+                "final_weighted_recon_loss": float(w_losses[checkpoint_steps[-1] - 1]),
+                "opt_time_sec": float(np.sum(s_times)),
+            },
+            step_key="subject",
+            prefix="subjects",
+        )
 
         if should_vis:
             vis_psnr_str = ", ".join(
@@ -962,6 +999,19 @@ def process_single_stage1_checkpoint(
     pd.DataFrame(metrics_history).to_csv(csv_log_path, index=False)
     pd.DataFrame(subject_summary_rows).to_csv(subj_csv_path, index=False)
 
+    # Curves over fitting steps, averaged over subjects (full-volume PSNR only at saved steps)
+    for row in metrics_history:
+        log_row(
+            wandb_run,
+            row,
+            step_key="fit_step",
+            prefix="train",
+            exclude=(
+                "stage1_dataset_loops", "stage1_outer_steps", "stage1_opt_time_sec",
+                "sample_prop", "reserved_vram_mb",
+            ),
+        )
+
     # Save bundled Stage 2A checkpoints at each power-of-two step
     for s_step in checkpoint_steps:
         i = s_step - 1
@@ -1007,6 +1057,13 @@ def process_single_stage1_checkpoint(
         f"Step {T} Mean Full-Vol PSNR: {final_full_psnr:.2f} dB | "
         f"VRAM (Fwd/Bwd): {max_fwd_vram_by_step[-1]:.0f}/{max_bwd_vram_by_step[-1]:.0f} MB"
     )
+
+    wandb_run.summary.update({
+        "final_mean_full_vol_psnr_db": final_full_psnr,
+        "wall_time_sec": total_wall,
+        "reserved_vram_mb": reserved_vram_mb,
+    })
+    wandb_run.finish()
 
 
 def run_stage2a_pipeline(
@@ -1160,7 +1217,7 @@ if __name__ == '__main__':
         "--min_checkpoint_step",
         type=int,
         default=None,
-        help="Minimum power-of-2 step to save checkpoints (overrides Stage2AConfig.min_checkpoint_step, default 2)."
+        help="Minimum power-of-2 step to save checkpoints (overrides Stage2AConfig.min_checkpoint_step, default 8)."
     )
     parser.add_argument(
         "--fit_lr",
@@ -1196,7 +1253,8 @@ if __name__ == '__main__':
         "--save_fp16_theta",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Save per-subject theta_j^* weights in float16 to halve disk footprint."
+        help="Save per-subject theta_j^* weights in float16 to halve RAM and disk footprint "
+             "(default on, disable with --no-save_fp16_theta)."
     )
     parser.add_argument(
         "--skip_existing_checkpoints",
@@ -1204,6 +1262,8 @@ if __name__ == '__main__':
         default=None,
         help="Skip Stage 1 checkpoints whose Phase 2A outputs are already complete."
     )
+
+    add_wandb_arguments(parser)
 
     args = parser.parse_args()
 
