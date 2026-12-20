@@ -73,21 +73,21 @@ def control_graph_to(control_graph: dict, device: torch.device) -> dict:
 
 
 def evaluation_queries(
-        head: Literal["mlp", "ce"],
+        head: Literal["mlp", "ce", "ce_plus"],
         all_coords: VoxelCoords,
         cell_voxels: CellVoxelIndices,
 ) -> tuple[list[VoxelCoords] | list[CellIndices], VoxelIndices]:
     """Splits the queries of a full volume into chunks of about EVAL_CHUNK_SIZE voxels.
 
     Args:
-        head (Literal["mlp", "ce"]): The head type.
+        head (Literal["mlp", "ce", "ce_plus"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
         cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
 
     Returns:
         The query chunks and the flat voxel indices in the order of the outputs.
     """
-    if head == "ce":
+    if head != "mlp":
         cells = torch.arange(cell_voxels.shape[0], device=cell_voxels.device)
 
         return (
@@ -183,7 +183,7 @@ def evaluate(
         model: GNN1 | GNN2 | GNN3,
         loader: DataLoader,
         dice_fn: DiceLoss,
-        head: Literal["mlp", "ce"],
+        head: Literal["mlp", "ce", "ce_plus"],
         all_coords: VoxelCoords,
         cell_voxels: CellVoxelIndices,
         num_classes: Annotated[int, Gt(0)],
@@ -197,7 +197,7 @@ def evaluate(
         model (GNN1 | GNN2 | GNN3): The model.
         loader (DataLoader): A DataLoader with batch size 1 and no shuffling.
         dice_fn (DiceLoss): The soft Dice loss.
-        head (Literal["mlp", "ce"]): The head type.
+        head (Literal["mlp", "ce", "ce_plus"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
         cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
         num_classes (int): Number of classes.

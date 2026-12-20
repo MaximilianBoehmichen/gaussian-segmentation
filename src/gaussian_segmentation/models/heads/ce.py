@@ -8,11 +8,14 @@ from torch import nn
 from torch_geometric.data import Batch
 
 from config.types import (
+    CellCandidateIndices,
+    CellCandidatePositions,
     CellIndicesBatch,
     CellTokens,
     CellVoxelFeatures,
     FourierFeatures,
     NodeLatents,
+    VoxelCoords,
     VoxelLogProbsBatch,
 )
 from gaussian_segmentation.dataset import (
@@ -202,8 +205,9 @@ class CrossAttentionHead(nn.Module):
             1, cells.unsqueeze(-1).expand(-1, -1, candidates.shape[-1])
         ) + data.ptr[:-1].view(-1, 1, 1)
 
+        relative = data.pos[candidates] - centers.unsqueeze(-2)
         tokens: CellTokens = self.latent_proj(latents[candidates]) + self.position_proj(
-            self._fourier_features(data.pos[candidates] - centers.unsqueeze(-2))
+            self._fourier_features(relative)
         )
 
         # The voxels of the first cell relative to its control point, the same for every cell
@@ -212,8 +216,12 @@ class CrossAttentionHead(nn.Module):
                 + range_min[0].to(cells.device)
                 - points[0, 0]
         )
-        h: CellVoxelFeatures = self.query_proj(self._fourier_features(offsets)).expand(
-            batch_size * num_cells, -1, -1
+        h = self._queries(
+            offsets,
+            relative.flatten(0, 1),
+            candidates.flatten(0, 1),
+            data,
+            control_graph,
         )
 
         tokens = tokens.flatten(0, 1)
@@ -223,6 +231,30 @@ class CrossAttentionHead(nn.Module):
         log_p = F.log_softmax(self.classifier(self.norm(h)), dim=-1)
 
         return log_p.view(batch_size, -1, log_p.shape[-1])
+
+    def _queries(
+            self,
+            offsets: VoxelCoords,
+            relative: CellCandidatePositions,
+            candidates: CellCandidateIndices,
+            data: Batch,
+            control_graph: ControlGraphBatch,
+    ) -> CellVoxelFeatures:
+        """The voxel queries of all cells, from the voxel positions in the cell.
+
+        Args:
+            offsets (VoxelCoords): The voxels relative to the cell center, the same for every cell.
+            relative (CellCandidatePositions): The candidates relative to their cell center.
+            candidates (CellCandidateIndices): The node indices of the candidates.
+            data (Batch): The batched Gaussian graphs.
+            control_graph (ControlGraphBatch): The batched control graphs.
+
+        Returns:
+            The voxel queries per cell.
+        """
+        return self.query_proj(self._fourier_features(offsets)).expand(
+            relative.shape[0], -1, -1
+        )
 
     def _fourier_features(self, positions: torch.Tensor) -> FourierFeatures:
         """[cos(2π p B), sin(2π p B)] in float32."""

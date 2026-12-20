@@ -44,6 +44,7 @@ from gaussian_segmentation.models.backbones.gat import GNN1
 from gaussian_segmentation.models.backbones.graph_unet import GNN3
 from gaussian_segmentation.models.backbones.graphconv import GNN2
 from gaussian_segmentation.models.heads.ce import CrossAttentionHead
+from gaussian_segmentation.models.heads.ce_plus import CrossAttentionPlusHead
 from gaussian_segmentation.models.heads.mlp import MLPHead
 from gaussian_segmentation.transforms import (
     AddControlLevels,
@@ -138,8 +139,11 @@ def build_model(config: SegmentationConfig) -> GNN1 | GNN2 | GNN3:
     Returns:
         The model.
     """
-    if config.head == "ce":
-        head = CrossAttentionHead(
+    if config.head != "mlp":
+        head_class = (
+            CrossAttentionPlusHead if config.head == "ce_plus" else CrossAttentionHead
+        )
+        head = head_class(
             config.latent_dim,
             num_classes=config.num_classes,
             hidden_dim=config.head_hidden_dim,
@@ -236,7 +240,7 @@ def sample_indices(
 
 
 def sample_queries(
-        head: Literal["mlp", "ce"],
+        head: Literal["mlp", "ce", "ce_plus"],
         all_coords: VoxelCoords,
         cell_voxels: CellVoxelIndices,
         fraction: Annotated[float, Interval(gt=0, le=1)],
@@ -246,7 +250,7 @@ def sample_queries(
     """Samples the training queries of the head for each volume of a batch.
 
     Args:
-        head (Literal["mlp", "ce"]): The head type.
+        head (Literal["mlp", "ce", "ce_plus"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
         cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
         fraction (float): Fraction of voxels (mlp) or cells (ce) per volume.
@@ -256,7 +260,7 @@ def sample_queries(
     Returns:
         The queries of the head and the flat voxel indices in the order of its output.
     """
-    if head == "ce":
+    if head != "mlp":
         total_cells = cell_voxels.shape[0]
         cells = sample_indices(
             total_cells, int(total_cells * fraction), batch_size, device
@@ -278,7 +282,7 @@ def train_one_epoch(
         optimizer: torch.optim.Optimizer,
         scaler: torch.amp.GradScaler,
         dice_fn: DiceLoss,
-        head: Literal["mlp", "ce"],
+        head: Literal["mlp", "ce", "ce_plus"],
         all_coords: VoxelCoords,
         cell_voxels: CellVoxelIndices,
         voxel_fraction: Annotated[float, Interval(gt=0, le=1)],
@@ -293,7 +297,7 @@ def train_one_epoch(
         optimizer (torch.optim.Optimizer): The optimizer.
         scaler (torch.amp.GradScaler): The AMP gradient scaler.
         dice_fn (DiceLoss): The soft Dice loss.
-        head (Literal["mlp", "ce"]): The head type.
+        head (Literal["mlp", "ce", "ce_plus"]): The head type.
         all_coords (VoxelCoords): All voxel coordinates of a volume.
         cell_voxels (CellVoxelIndices): The flat voxel indices of all cells.
         voxel_fraction (float): Fraction of voxels (mlp) or cells (ce) per sample and step.
@@ -394,7 +398,7 @@ def train(config: SegmentationConfig) -> None:
             probe["data"].to(device),
             probe_graph,
             torch.arange(2, device=device).unsqueeze(0)
-            if config.head == "ce"
+            if config.head != "mlp"
             else all_coords[:1000].unsqueeze(0),
         )
     )
@@ -439,7 +443,7 @@ def train(config: SegmentationConfig) -> None:
         )
         scheduler.step()
 
-        if not config.overfit or epoch % 10 == 0:
+        if not config.overfit or epoch % 100 == 0:
             val = evaluate(
                 model,
                 val_loader,
@@ -568,8 +572,8 @@ if __name__ == "__main__":
         "--head",
         type=str,
         default="ce",
-        choices=["mlp", "ce"],
-        help="The head, MLP or cross-attention.",
+        choices=["mlp", "ce", "ce_plus"],
+        help="The head: MLP, cross-attention, or cross-attention with the rendered intensity per voxel.",
     )
     parser.add_argument(
         "--hidden_dim", type=int, default=128, help="Width of the backbone layers."

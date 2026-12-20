@@ -81,7 +81,7 @@ class SegmentationConfig:
     cache: bool = False
     overfit: bool = False  # Train, validate and test on the first train/ subject
     backbone: Literal["gat", "graphconv", "unet"] = "graphconv"
-    head: Literal["mlp", "ce"] = "ce"
+    head: Literal["mlp", "ce", "ce_plus"] = "ce"
     hidden_dim: int = 128
     latent_dim: int = 32
     layers: int = 6  # Unused by the unet
