@@ -1,9 +1,9 @@
 """
 NISF baseline, evaluation: test-time latent fitting on the validation (or test) split.
 
-For every saved training checkpoint and every evaluation subject, a new latent code is fitted to the
-subject's image alone (MetaSeg's background-weighted MSE + the latent prior; no labels), with the decoder
-frozen (nisf_common.fit_latents). `--fit_decoder_lr > 0` also fine-tunes the decoder (reset for every subject).
+For every saved training checkpoint and every evaluation subject, a new latent (a code or a grid of codes, as
+the run was trained with) is fitted to the subject's image alone (MetaSeg's background-weighted MSE + the latent
+prior; no labels), with the decoder frozen (nisf_common.fit_latents). `--fit_decoder_lr > 0` also fine-tunes the decoder (reset for every subject).
 At fitting steps min_eval_step, min_eval_step * eval_step_factor, ..., max_fit_steps (default 16, 64, 256, 1024,
 4096) the whole volume is decoded: PSNR of the intensities and Dice of the predicted labels against the ground truth.
 
@@ -49,8 +49,8 @@ import yaml
 from nisf_common import (
     DEFAULT_WANDB_PROJECT,
     CoordinateGridCache,
-    NISFDecoder,
     add_wandb_arguments,
+    decoder_from_checkpoint,
     discover_split_subjects,
     evaluate_full_volume,
     fit_latents,
@@ -174,22 +174,13 @@ def evaluate_checkpoint(
     Returns:
         List[Dict[str, Any]]: One record per (subject, evaluation step).
     """
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    # on the CPU: besides the decoder it holds the training latents and their Adam moments (~3.3 GB of grids)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     tcfg = ckpt["config"]
     epoch = int(ckpt["epoch"])
     num_classes = tcfg["num_classes"]
     seg_head_kind = tcfg.get("seg_head", "linear")
-    decoder = NISFDecoder(
-        latent_dim=tcfg["latent_dim"],
-        hidden_dim=int(ckpt["hidden_dim"]),
-        num_hidden_layers=tcfg["num_hidden_layers"],
-        num_classes=num_classes,
-        in_dim=tcfg["in_dim"],
-        out_dim=tcfg["out_dim"],
-        omega_0=tcfg["omega_0"],
-        seg_head=seg_head_kind,
-    ).to(device)
-    decoder.load_state_dict(ckpt["decoder_state_dict"])
+    decoder = decoder_from_checkpoint(ckpt, device)
     fit_decoder = cfg.fit_decoder_lr > 0.0
     trained_state = copy.deepcopy(decoder.state_dict()) if fit_decoder else None
     for p in decoder.parameters():
@@ -379,7 +370,7 @@ def run_evaluation(
 
     print("==================================================================")
     print(f"NISF evaluation | {run_dir} | split '{split}' ({len(cached)} subjects) | "
-          f"{tcfg.get('seg_head', 'linear')} seg head")
+          f"{tcfg.get('seg_head', 'linear')} seg head | {tcfg.get('latent_kind', 'vector')} latent")
     print(f"Checkpoints: {[p.stem for p in ckpt_paths]}")
     print(f"Latent fitting: {cfg.max_fit_steps} steps x {cfg.fit_voxels_per_step:,} voxels, latent lr "
           f"{cfg.latent_lr:g}, decoder {'fine-tuned at ' + format(cfg.fit_decoder_lr, 'g') if cfg.fit_decoder_lr > 0 else 'frozen'}")

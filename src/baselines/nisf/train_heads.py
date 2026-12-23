@@ -7,7 +7,8 @@ this stage trains the head on the features of such image-only fits instead:
 
   1. Latent fitting (as MetaSeg's Phase 2A): for every training subject, a new latent is fitted to the image alone,
      decoder frozen, with the same function and settings as evaluate.py fits a validation subject. The latents are
-     kept at fitting steps T_f = 16, 64, 256, 1024, 4096 (the steps validation scores).
+     kept at fitting steps T_f = 16, 64, 256, 1024, 4096 (the steps validation scores). The latent is a code or a
+     grid of codes, as the run was trained with (--latent_kind of train.py).
   2. Head training (as MetaSeg's Phase 2B): for every kept T_f, a head of the run's type (--seg_head of train.py),
      initialized from the head trained with the decoder, is trained on the frozen decoder features of the T_f-step
      latents with the training labels: focal loss (gamma 3), AdamW lr 5e-5, 128 passes over the training subjects,
@@ -17,7 +18,8 @@ evaluate.py then also reports, at every fitting step T_f, the Dice of every save
 (MetaSeg's Phase 3 pairs heads and fitting steps the same way).
 
 Outputs, in <run>/heads/train_epoch_XXXX/ for every training checkpoint:
-    train_latents.pth       the fitted latents of the training subjects at every kept T_f
+    train_latents.pth       the fitted latents of the training subjects at every kept T_f (latent grids in
+                            half precision: 394 grids x 5 steps are ~2.7 GB instead of ~5.4 GB)
     head_tfXXXX_loopYYYY.pth  the head trained on T_f-step features, after YYYY passes
     heads_config.yml, fit_log.csv, head_metrics_log.csv
 W&B: one run per (checkpoint, T_f), train/* against head_loop.
@@ -46,6 +48,7 @@ from nisf_common import (
     CoordinateGridCache,
     NISFDecoder,
     add_wandb_arguments,
+    decoder_from_checkpoint,
     dice_counts,
     dice_from_counts,
     discover_split_subjects,
@@ -151,10 +154,13 @@ def fit_training_latents(
         device (torch.device): Compute device.
 
     Returns:
-        Tuple[Dict[int, torch.Tensor], List[Dict[str, Any]]]: Latents (N, D) on the CPU by step, and one log row per step.
+        Tuple[Dict[int, torch.Tensor], List[Dict[str, Any]]]: Latents (N, *decoder.latent_shape) on the CPU by step
+        (float32 vectors, float16 grids), and one log row per step.
     """
     num_subjects = img_all.shape[0]
-    kept = {s: torch.zeros(num_subjects, decoder.latent_dim) for s in save_steps}
+    # grids are kept in half precision to halve the file; the decoder runs in bfloat16, which is coarser still
+    kept_dtype = torch.float32 if decoder.latent_kind == "vector" else torch.float16
+    kept = {s: torch.zeros(num_subjects, *decoder.latent_shape, dtype=kept_dtype) for s in save_steps}
     recon_sums = {s: 0.0 for s in save_steps}
     fit_time = {s: 0.0 for s in save_steps}
     amp_enabled = cfg.use_amp and device.type == "cuda"
@@ -187,7 +193,7 @@ def fit_training_latents(
     rows = [{
         "fit_steps": s,
         "mean_batch_weighted_recon_loss": recon_sums[s] / num_subjects,
-        "mean_latent_norm": float(kept[s].norm(dim=1).mean()),
+        "mean_latent_norm": float(kept[s].float().flatten(1).norm(dim=1).mean()),
         "fit_time_sec": round(fit_time[s], 3),
     } for s in save_steps]
     return kept, rows
@@ -211,7 +217,7 @@ def train_head(
     Args:
         decoder (NISFDecoder): The frozen decoder.
         init_head (nn.Module): The head trained with the decoder (copied, not changed).
-        latents (torch.Tensor): Fitted latents of the training subjects (N, D) on `device`.
+        latents (torch.Tensor): Fitted latents of the training subjects (N, *decoder.latent_shape) on `device`.
         seg_all (torch.Tensor): Training labels (N, N_voxels), uint8.
         coords_grid (torch.Tensor): Coordinate grid (N_voxels, 3) on `device`.
         cfg (NISFHeadsConfig): Stage settings.
@@ -251,7 +257,7 @@ def train_head(
             target = seg_all[s, vox].to(device, non_blocking=True).long()
             coords = coords_grid[vox.to(device)].unsqueeze(0)
             with torch.no_grad(), torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                features = decoder.features(coords, latents[s:s + 1])[0]
+                features = decoder.features(coords, latents[s:s + 1].float())[0]
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 logits = head(features)
             loss = multiclass_focal_loss(logits, target, gamma=cfg.focal_gamma)
@@ -325,7 +331,8 @@ def run_heads(
     coords_grid = CoordinateGridCache(device).get_coords(spatial_shape)
 
     print("==================================================================")
-    print(f"NISF separate heads | {run_dir} | {len(train_subject_ids)} training subjects | {seg_head_kind} head")
+    print(f"NISF separate heads | {run_dir} | {len(train_subject_ids)} training subjects | {seg_head_kind} head | "
+          f"{tcfg.get('latent_kind', 'vector')} latent")
     print(f"Checkpoints: {[p.stem for p in ckpt_paths]}")
     print(f"Latent fitting: {cfg.max_fit_steps} steps x {cfg.fit_voxels_per_step:,} voxels, kept at {save_steps}")
     print(f"Heads: {cfg.max_head_loops} passes, 1 subject x {cfg.head_voxels_per_step:,} voxels per step, "
@@ -351,21 +358,12 @@ def run_heads(
                 yaml.dump({**asdict(cfg), "fit_config": fit_cfg, "save_steps": save_steps,
                            "train_checkpoint": ckpt_path.name, "seg_head": seg_head_kind}, f, default_flow_style=False)
 
-            ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+            # on the CPU: besides the decoder it holds the training latents and their Adam moments (~3.3 GB of grids)
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             if list(ckpt["train_subject_ids"]) != train_subject_ids:
                 raise ValueError(f"{ckpt_path.name} was trained on other subjects than {ckpt_paths[0].name}")
             epoch = int(ckpt["epoch"])
-            decoder = NISFDecoder(
-                latent_dim=tcfg["latent_dim"],
-                hidden_dim=int(ckpt["hidden_dim"]),
-                num_hidden_layers=tcfg["num_hidden_layers"],
-                num_classes=num_classes,
-                in_dim=tcfg["in_dim"],
-                out_dim=tcfg["out_dim"],
-                omega_0=tcfg["omega_0"],
-                seg_head=seg_head_kind,
-            ).to(device)
-            decoder.load_state_dict(ckpt["decoder_state_dict"])
+            decoder = decoder_from_checkpoint(ckpt, device)
             decoder.eval()
             for p in decoder.parameters():
                 p.requires_grad_(False)

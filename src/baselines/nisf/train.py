@@ -15,16 +15,21 @@ so only the subjects of a step move.
 Segmentation head (--seg_head): "linear", one linear layer as in the NISF paper (default), or "mlp", MetaSeg's
 2-layer head, Linear(h, h) -> LeakyReLU -> Linear(h, C). Either is trained jointly with the decoder and latents.
 
+Latent (--latent_kind): "vector", one code per subject as in the NISF paper (default), or "grid", a grid of codes
+per subject that the decoder reads interpolated at each coordinate. The grid holds
+num_voxels / latent_compression_factor values (default 10%, as a 10%-compressed representation of the volume).
+
 Parameter budget: the decoder's width is set so that the decoder without its segmentation head has
 num_voxels / compression_factor parameters (default 10%). The segmentation head (like MetaSeg's) and the
-latent codes are not counted, so both heads get the same decoder width.
+latents are not counted, so both heads get the same decoder width.
 
 Test-time latent fitting and evaluation: evaluate.py.
 
 Outputs, in <output_path>/cf_<X>/<run_name or start timestamp>/train/:
     checkpoints/train_epoch_XXXX.pth   at the epochs of --checkpoint_epochs (default 0, 32, 128, 512, 2048) and the
                                        last epoch; epoch 0 is the untrained decoder, the no-training reference
-    train_latest.pth                   after every epoch (continue with --resume_from)
+    train_latest.pth                   at every checkpoint and at least every --latest_save_minutes
+                                       (continue with --resume_from)
     train_config.yml, train_metrics_log.csv
 W&B: one run per training run (resuming continues it), train/* against `epoch`.
 """
@@ -48,7 +53,10 @@ import tqdm
 import yaml
 
 from nisf_common import (
+    DEFAULT_LATENT_DIM,
     DEFAULT_WANDB_PROJECT,
+    LATENT_ADAM_EPS,
+    LATENT_KINDS,
     CoordinateGridCache,
     NISFDecoder,
     SEG_HEADS,
@@ -60,6 +68,7 @@ from nisf_common import (
     flush_metrics_csv,
     init_run,
     is_checkpoint_epoch,
+    latent_grid_shape_for_budget,
     log_row,
     multiclass_focal_loss,
     preload_subjects_as_uint8,
@@ -75,7 +84,9 @@ torch.set_float32_matmul_precision('high')
 class NISFTrainConfig:
     """Hyperparameters of NISF training."""
     compression_factor: float = 10.0            # Voxels per decoder parameter, seg head excluded (10 = 10%)
-    latent_dim: int = 128                       # Size of a subject's latent code (not counted in the budget)
+    latent_kind: str = "vector"                 # "vector": one code per subject (NISF paper); "grid": a grid of codes
+    latent_dim: Optional[int] = None            # Size of the code the decoder reads; None = 128 (vector), 32 (grid)
+    latent_compression_factor: float = 10.0     # Grid only: voxels per latent value of a subject (10 = 10%)
     num_hidden_layers: int = 5                  # Sine layers, as in MetaSeg
     seg_head: str = "linear"                    # "linear" (NISF paper) or "mlp" (MetaSeg's 2-layer head); not in the budget
     omega_0: float = 30.0
@@ -90,12 +101,15 @@ class NISFTrainConfig:
     # Checkpoints (validated and given separate heads downstream), plus the last epoch; epoch 0 = untrained decoder,
     # the no-training reference (decided 2026-12-19)
     checkpoint_epochs: Tuple[int, ...] = (0, 32, 128, 512, 2048)
+    # train_latest.pth is also written when this long has passed since the last time. Not after every epoch: with
+    # latent grids the file is ~3.3 GB (394 grids and their two Adam moments).
+    latest_save_minutes: float = 10.0
     subjects_per_step: int = 4
     voxels_per_subject: int = 250_000           # Random voxels per subject and step (~3.6% of a volume)
     decoder_lr: float = 1e-4                    # Adam
     latent_lr: float = 1e-3                     # SparseAdam; each latent only moves when its subject is sampled
     latent_init_std: float = 1e-2
-    latent_reg_weight: float = 1e-1             # * mean(z^2) over the step's latents
+    latent_reg_weight: float = 1e-1             # * mean(z^2) over the values of the step's latents
     decoder_l2_weight: float = 1e-5             # * sum(w^2) over the decoder's parameters
 
     # Losses (MetaSeg's)
@@ -156,6 +170,7 @@ def save_latest(
         "run_name": run_name,
         "config": asdict(cfg),
         "hidden_dim": decoder.hidden_dim,
+        "latent_grid_shape": None if decoder.latent_grid_shape is None else list(decoder.latent_grid_shape),
         "spatial_shape": spatial_shape,
         "train_subject_ids": train_subject_ids,
         "elapsed_optimization_time_sec": elapsed_opt_time_sec,
@@ -184,6 +199,10 @@ def run_training(
     `run_name` replaces the start timestamp as the run folder name (a folder that already has checkpoints is
     refused). With `resume_from`, training continues in that checkpoint's run folder.
     """
+    if cfg.latent_kind not in LATENT_KINDS:
+        raise ValueError(f"latent_kind must be one of {LATENT_KINDS}, got {cfg.latent_kind!r}")
+    if cfg.latent_dim is None:
+        cfg.latent_dim = DEFAULT_LATENT_DIM[cfg.latent_kind]
     for name in ("subjects_per_step", "voxels_per_subject", "max_epochs", "latent_dim"):
         if getattr(cfg, name) < 1:
             raise ValueError(f"{name} must be >= 1, got {getattr(cfg, name)}")
@@ -238,6 +257,11 @@ def run_training(
         in_dim=cfg.in_dim,
         out_dim=cfg.out_dim,
     )
+    grid_shape: Optional[Tuple[int, ...]] = None
+    latent_target = latent_numel = cfg.latent_dim      # values of one subject's latent
+    if cfg.latent_kind == "grid":
+        grid_shape, latent_target, latent_numel = latent_grid_shape_for_budget(
+            spatial_shape, cfg.latent_dim, cfg.latent_compression_factor)
     decoder = NISFDecoder(
         latent_dim=cfg.latent_dim,
         hidden_dim=hidden_dim,
@@ -247,15 +271,18 @@ def run_training(
         out_dim=cfg.out_dim,
         omega_0=cfg.omega_0,
         seg_head=cfg.seg_head,
+        latent_grid_shape=grid_shape,
     ).to(device)
     seg_head_params = sum(p.numel() for p in decoder.seg_out.parameters())
     decoder_params = sum(p.numel() for p in decoder.parameters())
-    latents = nn.Embedding(num_subjects, cfg.latent_dim, sparse=True).to(device)
+    # one row per subject: its code, or its grid flattened (viewed as decoder.latent_shape in the step)
+    latents = nn.Embedding(num_subjects, latent_numel, sparse=True).to(device)
     with torch.no_grad():
         latents.weight.normal_(0.0, cfg.latent_init_std)
 
     decoder_opt = torch.optim.Adam(decoder.parameters(), lr=cfg.decoder_lr)
-    latent_opt = torch.optim.SparseAdam(list(latents.parameters()), lr=cfg.latent_lr)
+    latent_opt = torch.optim.SparseAdam(list(latents.parameters()), lr=cfg.latent_lr,
+                                        eps=LATENT_ADAM_EPS[cfg.latent_kind])
 
     start_epoch = 1
     elapsed_opt_time = 0.0
@@ -273,12 +300,19 @@ def run_training(
         ckpt = torch.load(resume_from, map_location=device, weights_only=False)
         if ckpt["train_subject_ids"] != train_subject_ids:
             raise ValueError("The checkpoint was trained on other subjects (check --max_train_subjects)")
+        ckpt_latent_kind = ckpt["config"].get("latent_kind", "vector")
+        if ckpt_latent_kind != cfg.latent_kind:
+            raise ValueError(f"The checkpoint has a {ckpt_latent_kind} latent, not a {cfg.latent_kind} one "
+                             f"(pass --latent_kind {ckpt_latent_kind})")
         if int(ckpt["hidden_dim"]) != hidden_dim:
             raise ValueError(f"The checkpoint's decoder width {ckpt['hidden_dim']} differs from {hidden_dim}")
         ckpt_seg_head = ckpt["config"].get("seg_head", "linear")
         if ckpt_seg_head != cfg.seg_head:
             raise ValueError(f"The checkpoint has seg head '{ckpt_seg_head}', not '{cfg.seg_head}' "
                              f"(pass --seg_head {ckpt_seg_head})")
+        if tuple(ckpt["latents"].shape) != tuple(latents.weight.shape):
+            raise ValueError(f"The checkpoint's latents {tuple(ckpt['latents'].shape)} differ from "
+                             f"{tuple(latents.weight.shape)} (check --latent_dim and --latent_compression_factor)")
         decoder.load_state_dict(ckpt["decoder_state_dict"])
         with torch.no_grad():
             latents.weight.copy_(ckpt["latents"].to(device))
@@ -287,6 +321,7 @@ def run_training(
         start_epoch = int(ckpt["epoch"]) + 1
         elapsed_opt_time = float(ckpt["elapsed_optimization_time_sec"])
         metrics_history = list(ckpt.get("metrics_history", []))
+        del ckpt   # with latent grids it holds ~3.3 GB on the GPU (the grids and their Adam moments)
         if config_path.exists():
             with open(config_path) as f:
                 resume_history = list((yaml.safe_load(f) or {}).get("resume_history", []))
@@ -306,7 +341,9 @@ def run_training(
         "target_budget_params": target_params,
         "seg_head_params": seg_head_params,         # not counted in the budget
         "decoder_params": decoder_params,           # budget_params + seg_head_params
-        "latent_params_per_subject": cfg.latent_dim,
+        "latent_grid_shape": None if grid_shape is None else list(grid_shape),
+        "latent_params_per_subject": latent_numel,  # not counted in the budget; a grid has a budget of its own
+        "target_latent_params_per_subject": latent_target,
         "spatial_shape": list(spatial_shape),
         "num_train_subjects": num_subjects,
         "train_subject_ids": train_subject_ids,
@@ -336,8 +373,12 @@ def run_training(
     print(f"NISF training | run {run_dir}")
     print(f"Subjects {num_subjects} | volume {tuple(spatial_shape)} ({num_voxels:,} voxels)")
     print(f"Decoder width {hidden_dim} | budget {budget_params:,} params (target {target_params:,}, "
-          f"{num_voxels / budget_params:.2f}x) | not counted: {cfg.seg_head} seg head {seg_head_params:,}, "
-          f"latents {num_subjects} x {cfg.latent_dim}")
+          f"{num_voxels / budget_params:.2f}x) | not counted: {cfg.seg_head} seg head {seg_head_params:,}")
+    if grid_shape is None:
+        print(f"Latents: {num_subjects} vectors of {cfg.latent_dim}")
+    else:
+        print(f"Latents: {num_subjects} grids of {cfg.latent_dim} x {' x '.join(map(str, grid_shape))} = "
+              f"{latent_numel:,} values (target {latent_target:,}, {num_voxels / latent_numel:.2f} voxels per value)")
     print(f"Epochs {start_epoch}..{cfg.max_epochs} | {steps_per_epoch} steps of "
           f"{cfg.subjects_per_step} x {M:,} voxels | W&B {cfg.wandb_mode}")
     print("==================================================================")
@@ -347,6 +388,8 @@ def run_training(
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
     interrupted = False
+    latest_epoch = start_epoch - 1                  # the epoch train_latest.pth holds
+    t_latest = time.perf_counter()
 
     if resume_from is None and 0 in cfg.checkpoint_epochs:
         # the untrained decoder and latents, as the no-training reference (MetaSeg keeps its loop 0 the same way)
@@ -381,7 +424,7 @@ def run_training(
                 target_seg = target_seg.reshape(-1).long()
                 coords = coords_grid[vox.to(device).reshape(-1)].view(b, M, -1)
 
-                z = latents(subj_idx.to(device))                          # (b, D)
+                z = latents(subj_idx.to(device)).view(b, *decoder.latent_shape)   # (b, D) or (b, D, g0, g1, g2)
                 with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                     recon, logits = decoder(coords, z)
                 recon = recon.reshape(-1, cfg.out_dim)
@@ -436,8 +479,11 @@ def run_training(
             }
             metrics_history.append(row)
 
-            save_latest(latest_path, decoder, latents, decoder_opt, latent_opt, cfg, run_name,
-                        train_subject_ids, list(spatial_shape), epoch, elapsed_opt_time, metrics_history)
+            if ckpt_name or time.perf_counter() - t_latest >= cfg.latest_save_minutes * 60.0:
+                save_latest(latest_path, decoder, latents, decoder_opt, latent_opt, cfg, run_name,
+                            train_subject_ids, list(spatial_shape), epoch, elapsed_opt_time, metrics_history)
+                latest_epoch = epoch
+                t_latest = time.perf_counter()
             if ckpt_name:
                 shutil.copyfile(latest_path, ckpt_dir / ckpt_name)
 
@@ -453,10 +499,13 @@ def run_training(
             )
 
     except KeyboardInterrupt:
-        # train_latest.pth already holds the last completed epoch: nothing half-finished is saved
+        # nothing half-finished is saved: train_latest.pth holds the last epoch it was written after
         interrupted = True
         flush_metrics_csv(csv_path, metrics_history)
-        print(f"\nInterrupted. Continue with --resume_from {latest_path}")
+        if latest_path.exists():
+            print(f"\nInterrupted. Continue from epoch {latest_epoch} with --resume_from {latest_path}")
+        else:
+            print("\nInterrupted before the first save: nothing to continue from")
 
     wandb_run.finish(exit_code=1 if interrupted else 0)
 
@@ -473,13 +522,21 @@ if __name__ == '__main__':
     parser.add_argument("--compression_factor", type=float, default=None,
                         help="Voxels per decoder parameter (default 10; the segmentation head and the "
                              "latents are not counted).")
-    parser.add_argument("--latent_dim", type=int, default=None, help="Latent code size (default 128).")
+    parser.add_argument("--latent_kind", type=str, default=None, choices=list(LATENT_KINDS),
+                        help="A subject's latent: 'vector', one code (NISF paper, default), or 'grid', a grid of "
+                             "codes interpolated at each coordinate. Not counted in the decoder's budget.")
+    parser.add_argument("--latent_dim", type=int, default=None,
+                        help="Size of the code the decoder reads (default 128 for a vector, 32 for a grid).")
+    parser.add_argument("--latent_compression_factor", type=float, default=None,
+                        help="Grid only: voxels per latent value of a subject (default 10 = 10%% of the voxels).")
     parser.add_argument("--seg_head", type=str, default=None, choices=list(SEG_HEADS),
                         help="Segmentation head: 'linear' (NISF paper, default) or 'mlp' (MetaSeg's 2-layer head, "
                              "trained jointly here). Not counted in the budget.")
     parser.add_argument("--max_epochs", type=int, default=None, help="Training epochs (default 2048).")
     parser.add_argument("--checkpoint_epochs", type=int, nargs="+", default=None,
                         help="Epochs with a checkpoint, besides the last (default 0 32 128 512 2048; 0 = untrained).")
+    parser.add_argument("--latest_save_minutes", type=float, default=None,
+                        help="Also write train_latest.pth when this long has passed (default 10; 0 = every epoch).")
     parser.add_argument("--subjects_per_step", type=int, default=None, help="Subjects per step (default 4).")
     parser.add_argument("--voxels_per_subject", type=int, default=None,
                         help="Random voxels per subject and step (default 250000).")

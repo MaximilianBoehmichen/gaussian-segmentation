@@ -4,6 +4,7 @@
 #     bash src/baselines/nisf/slurm/submit.sh <RUN> [extra sbatch arguments for all jobs]
 # The variables of common.sh / train.sbatch / heads.sbatch / val.sbatch pass through, e.g.
 #     SEG_HEAD=mlp bash src/baselines/nisf/slurm/submit.sh mlp_head_v1
+#     LATENT=grid bash src/baselines/nisf/slurm/submit.sh grid_linear_head_v1    # latent grid instead of one code
 #     MAX_EPOCHS=512 TRAIN_ARGS="--latent_dim 256" bash src/baselines/nisf/slurm/submit.sh latent256_v1
 #     SEPARATE_HEADS=0 bash src/baselines/nisf/slurm/submit.sh linear_head_v1    # no separate heads: training -> validation
 set -euo pipefail

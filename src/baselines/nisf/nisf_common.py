@@ -1,12 +1,14 @@
 """
 Shared parts of the NISF baseline (Neural Implicit Segmentation Functions, an auto-decoder): the
-latent-conditioned SIREN decoder and its segmentation heads, its width for a parameter budget, test-time latent
-fitting, Dice bookkeeping, the full-volume PSNR / Dice evaluation and the separate heads of train_heads.py.
+latent-conditioned SIREN decoder and its segmentation heads, its width for a parameter budget, the per-subject
+latent (one code, or a grid of codes interpolated at each coordinate), test-time latent fitting, Dice bookkeeping,
+the full-volume PSNR / Dice evaluation and the separate heads of train_heads.py.
 
 Data loading, the losses and the W&B helper come from ../meta_learning, so both INR baselines see
 exactly the same preprocessed volumes (transpose, 99.95th-percentile clipping, uint8) and losses.
 """
 
+import itertools
 import math
 import time
 import sys
@@ -35,10 +37,12 @@ from stage1 import (  # noqa: E402  (needs the path above)
 from wandb_logging import add_wandb_arguments, init_run, log_row, middle_slice_grid, run_group  # noqa: E402
 
 __all__ = [
-    "CachedSubjectUint8", "CoordinateGridCache", "DEFAULT_WANDB_PROJECT", "NISFDecoder", "SEG_HEADS", "add_wandb_arguments",
+    "CachedSubjectUint8", "CoordinateGridCache", "DEFAULT_LATENT_DIM", "DEFAULT_WANDB_PROJECT", "LATENT_ADAM_EPS",
+    "LATENT_KINDS", "NISFDecoder", "SEG_HEADS", "add_wandb_arguments", "decoder_from_checkpoint",
     "decoder_param_count", "decoder_width_for_budget", "dice_counts", "dice_from_counts", "discover_split_subjects",
-    "evaluate_full_volume", "fit_latents", "flush_metrics_csv", "init_run", "is_checkpoint_epoch", "load_separate_heads",
-    "log_row", "make_seg_head", "middle_slice_grid", "geometric_steps", "select_checkpoints", "separate_heads_dir",
+    "evaluate_full_volume", "fit_latents", "flush_metrics_csv", "init_run", "is_checkpoint_epoch",
+    "latent_grid_shape_for_budget", "load_separate_heads", "log_row", "make_seg_head", "middle_slice_grid",
+    "geometric_steps", "sample_latent_grid", "select_checkpoints", "separate_heads_dir",
     "multiclass_focal_loss", "preload_subjects_as_uint8", "psnr_from_mse", "run_group",
     "weighted_reconstruction_loss",
 ]
@@ -49,6 +53,74 @@ DEFAULT_WANDB_PROJECT = "gaussian-segmentation-nisf"
 #   "linear"  one linear layer, as in the NISF paper (both outputs are single linear layers)
 #   "mlp"     MetaSeg's head: Linear(h, h) -> LeakyReLU(0.01) -> Linear(h, C), here trained jointly with the decoder
 SEG_HEADS = ("linear", "mlp")
+
+# A subject's latent:
+#   "vector"  one code of latent_dim numbers for the whole volume, as in the NISF paper
+#   "grid"    a grid of codes (latent_dim, g0, g1, g2) over the volume; the decoder reads the code interpolated at
+#             each coordinate. Its size follows a budget of its own, see latent_grid_shape_for_budget
+LATENT_KINDS = ("vector", "grid")
+DEFAULT_LATENT_DIM = {"vector": 128, "grid": 32}
+
+# Adam's epsilon for the latents. The losses are means over the sampled voxels, and a grid point only sees the
+# voxels around it (~0.04% of the volume), so its gradients are several orders of magnitude smaller than a
+# vector's and would otherwise sink to the default epsilon as the fit improves, which shrinks the steps.
+LATENT_ADAM_EPS = {"vector": 1e-8, "grid": 1e-15}
+
+
+def latent_grid_shape_for_budget(
+        spatial_shape: Sequence[int],
+        channels: int,
+        latent_compression_factor: float,
+) -> Tuple[Tuple[int, ...], int, int]:
+    """
+    Finds the latent grid whose number of values, channels * g0 * g1 * g2, is closest to
+    num_voxels / latent_compression_factor, with the same downsampling along every axis as far as whole grid
+    points allow (the grid points sit on the volume's corners and evenly in between).
+
+    Args:
+        spatial_shape (Sequence[int]): Volume shape.
+        channels (int): Size of the code at each grid point.
+        latent_compression_factor (float): Voxels per latent value (10 = 10% of the voxel count).
+
+    Returns:
+        Tuple[Tuple[int, ...], int, int]: (grid shape, target number of values, actual number of values).
+    """
+    if channels < 1:
+        raise ValueError(f"channels must be >= 1, got {channels}")
+    if latent_compression_factor <= 0.0:
+        raise ValueError("latent_compression_factor must be strictly positive.")
+    num_voxels = math.prod(spatial_shape)
+    target = max(1, int(round(num_voxels / latent_compression_factor)))
+    scale = (target / (channels * num_voxels)) ** (1.0 / len(spatial_shape))     # grid points per voxel, per axis
+    ideal = [s * scale for s in spatial_shape]
+    options = [sorted({min(s, max(2, math.floor(v))), min(s, max(2, math.ceil(v)))})
+               for s, v in zip(spatial_shape, ideal)]
+
+    def cost(grid: Tuple[int, ...]) -> Tuple[int, float]:
+        return abs(channels * math.prod(grid) - target), sum((g / v - 1.0) ** 2 for g, v in zip(grid, ideal))
+
+    grid_shape = min(itertools.product(*options), key=cost)
+    return tuple(grid_shape), target, channels * math.prod(grid_shape)
+
+
+def sample_latent_grid(grid: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+    """
+    Trilinear interpolation of latent grids at coordinates. The coordinates -1 and 1 (the first and last voxel
+    of an axis) are the first and last grid point of that axis.
+
+    Args:
+        grid (torch.Tensor): Latent grids (B, C, g0, g1, g2), with g0, g1, g2 along the volume's axes 0, 1, 2.
+        coords (torch.Tensor): Coordinates in [-1, 1] of shape (B, M, 3), in the order of the volume's axes.
+
+    Returns:
+        torch.Tensor: The codes at the coordinates (B, M, C), float32.
+    """
+    # grid_sample reads a coordinate as (x, y, z) = (last, middle, first) axis of the grid
+    points = coords.flip(-1)[:, :, None, None, :]                                # (B, M, 1, 1, 3)
+    with torch.autocast(coords.device.type, enabled=False):
+        codes = F.grid_sample(grid.float(), points.float(), mode="bilinear", padding_mode="border",
+                              align_corners=True)                                # (B, C, M, 1, 1)
+    return codes[..., 0, 0].transpose(1, 2)
 
 
 def decoder_param_count(
@@ -66,7 +138,7 @@ def decoder_param_count(
 
     Args:
         hidden_dim (int): Width h of the sine layers.
-        latent_dim (int): Size D of a subject's latent code.
+        latent_dim (int): Size D of the latent code the decoder reads (a grid's channels).
         num_hidden_layers (int): Number of sine layers L.
         num_classes (int): Number of segmentation classes C.
         in_dim (int): Coordinate dimensionality.
@@ -106,7 +178,7 @@ def decoder_width_for_budget(
     Args:
         num_voxels (int): Voxels of one volume.
         compression_factor (float): Voxels per budgeted parameter (10 = 10% of the voxel count).
-        latent_dim (int): Size D of a subject's latent code.
+        latent_dim (int): Size D of the latent code the decoder reads (a grid's channels).
         num_hidden_layers (int): Number of sine layers L (>= 2).
         in_dim (int): Coordinate dimensionality.
         out_dim (int): Intensity channels.
@@ -162,8 +234,11 @@ class NISFDecoder(nn.Module):
     with two outputs on the last sine layer: the intensity (a linear layer) and the class logits (a linear
     layer as in the NISF paper, or MetaSeg's 2-layer MLP head; see SEG_HEADS).
 
-    The first layer is applied as W_x x + (W_z z + b), so the latent part is computed once per subject
-    instead of once per voxel; this equals a linear layer on the concatenation [x, z].
+    The latent code is one vector per subject, or, with `latent_grid_shape`, the subject's latent grid
+    interpolated at the coordinate (see LATENT_KINDS). The decoder itself is the same for both.
+
+    The first layer is applied as W_x x + (W_z z + b). With a vector, the latent part is computed once per
+    subject instead of once per voxel; this equals a linear layer on the concatenation [x, z].
     """
 
     def __init__(
@@ -176,6 +251,7 @@ class NISFDecoder(nn.Module):
             out_dim: int = 1,
             omega_0: float = 30.0,
             seg_head: str = "linear",
+            latent_grid_shape: Optional[Sequence[int]] = None,
     ) -> None:
         """
         Initializes the decoder with SIREN initialization (the segmentation head keeps PyTorch's default
@@ -187,7 +263,7 @@ class NISFDecoder(nn.Module):
         The latent columns keep the bound 1 / (in_dim + latent_dim).
 
         Args:
-            latent_dim (int): Size D of a subject's latent code.
+            latent_dim (int): Size D of the latent code the decoder reads (a grid's channels).
             hidden_dim (int): Width h of the sine layers.
             num_hidden_layers (int): Number of sine layers L.
             num_classes (int): Number of segmentation classes C.
@@ -195,11 +271,15 @@ class NISFDecoder(nn.Module):
             out_dim (int): Intensity channels.
             omega_0 (float): SIREN frequency factor.
             seg_head (str): "linear" or "mlp" (see SEG_HEADS).
+            latent_grid_shape (Optional[Sequence[int]]): Grid (g0, g1, g2) of a subject's latent; None = one vector.
         """
         if seg_head not in SEG_HEADS:
             raise ValueError(f"seg_head must be one of {SEG_HEADS}, got {seg_head!r}")
+        if latent_grid_shape is not None and len(latent_grid_shape) != in_dim:
+            raise ValueError(f"latent_grid_shape needs {in_dim} axes, got {tuple(latent_grid_shape)}")
         super().__init__()
         self.latent_dim = latent_dim
+        self.latent_grid_shape = None if latent_grid_shape is None else tuple(int(g) for g in latent_grid_shape)
         self.hidden_dim = hidden_dim
         self.num_hidden_layers = num_hidden_layers
         self.num_classes = num_classes
@@ -227,13 +307,23 @@ class NISFDecoder(nn.Module):
 
         self.seg_out = make_seg_head(hidden_dim, num_classes, seg_head)
 
+    @property
+    def latent_shape(self) -> Tuple[int, ...]:
+        """Shape of one subject's latent: (latent_dim,), or (latent_dim, g0, g1, g2) for a grid."""
+        return (self.latent_dim,) + (self.latent_grid_shape or ())
+
+    @property
+    def latent_kind(self) -> str:
+        """"vector" or "grid" (see LATENT_KINDS)."""
+        return "vector" if self.latent_grid_shape is None else "grid"
+
     def forward(self, coords: torch.Tensor, latents: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Decodes the coordinates of B subjects.
 
         Args:
             coords (torch.Tensor): Coordinates in [-1, 1] of shape (B, M, in_dim).
-            latents (torch.Tensor): Latent codes of shape (B, latent_dim), one per subject.
+            latents (torch.Tensor): The subjects' latents of shape (B, *latent_shape).
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Intensities (B, M, out_dim) and class logits (B, M, C).
@@ -247,16 +337,49 @@ class NISFDecoder(nn.Module):
 
         Args:
             coords (torch.Tensor): Coordinates in [-1, 1] of shape (B, M, in_dim).
-            latents (torch.Tensor): Latent codes of shape (B, latent_dim), one per subject.
+            latents (torch.Tensor): The subjects' latents of shape (B, *latent_shape): one code (B, latent_dim) per
+                subject, or one grid (B, latent_dim, g0, g1, g2) per subject, interpolated at the coordinates.
 
         Returns:
             torch.Tensor: Features of shape (B, M, hidden_dim).
         """
         weight = self.first_layer.linear.weight
+        bias = self.first_layer.linear.bias
         pre_coords = F.linear(coords, weight[:, :self.in_dim])
-        pre_latent = F.linear(latents, weight[:, self.in_dim:], self.first_layer.linear.bias)
-        features = torch.sin(self.omega_0 * (pre_coords + pre_latent.unsqueeze(1)))
+        if latents.dim() == 2:
+            pre_latent = F.linear(latents, weight[:, self.in_dim:], bias).unsqueeze(1)
+        else:
+            pre_latent = F.linear(sample_latent_grid(latents, coords), weight[:, self.in_dim:], bias)
+        features = torch.sin(self.omega_0 * (pre_coords + pre_latent))
         return self.hidden_layers(features)
+
+
+def decoder_from_checkpoint(ckpt: Dict[str, Any], device: torch.device) -> NISFDecoder:
+    """
+    Rebuilds the decoder of a training checkpoint (train.py) with its weights.
+
+    Args:
+        ckpt (Dict[str, Any]): The loaded checkpoint. Checkpoints older than the latent grid have no
+            "latent_grid_shape" and hold a vector-latent decoder.
+        device (torch.device): Device of the decoder.
+
+    Returns:
+        NISFDecoder: The decoder, in training mode, its parameters requiring gradients.
+    """
+    tcfg = ckpt["config"]
+    decoder = NISFDecoder(
+        latent_dim=tcfg["latent_dim"],
+        hidden_dim=int(ckpt["hidden_dim"]),
+        num_hidden_layers=tcfg["num_hidden_layers"],
+        num_classes=tcfg["num_classes"],
+        in_dim=tcfg["in_dim"],
+        out_dim=tcfg["out_dim"],
+        omega_0=tcfg["omega_0"],
+        seg_head=tcfg.get("seg_head", "linear"),
+        latent_grid_shape=ckpt.get("latent_grid_shape"),
+    ).to(device)
+    decoder.load_state_dict(ckpt["decoder_state_dict"])
+    return decoder
 
 
 def is_checkpoint_epoch(epoch: int, checkpoint_epochs: Sequence[int], max_epochs: int) -> bool:
@@ -339,7 +462,7 @@ def evaluate_full_volume(
 
     Args:
         decoder (NISFDecoder): The decoder.
-        latent (torch.Tensor): The subject's latent code (1, latent_dim).
+        latent (torch.Tensor): The subject's latent (1, *decoder.latent_shape).
         coords_flat (torch.Tensor): Coordinate grid (N_voxels, in_dim) in [-1, 1].
         img_u8 (torch.Tensor): True intensities (N_voxels, 1), uint8, on the decoder's device.
         seg_u8 (torch.Tensor): True labels (N_voxels,), uint8, on the decoder's device.
@@ -419,7 +542,8 @@ def fit_latents(
         decoder_optimizer: Optional[torch.optim.Optimizer] = None,
 ) -> torch.Tensor:
     """
-    Test-time latent fitting: fits a new latent code to each of B images alone (no labels), with Adam on
+    Test-time latent fitting: fits a new latent (a code or a grid of codes, as the decoder was trained with)
+    to each of B images alone (no labels), with Adam on
     the background-weighted MSE of `voxels_per_step` random voxels plus the latent prior. The decoder only
     changes if `decoder_optimizer` is given (its parameters must then require gradients).
 
@@ -442,11 +566,12 @@ def fit_latents(
         bg_threshold (float): Intensity at or below which a voxel is background.
         amp_enabled (bool): Use bfloat16 autocast.
         callback_steps (Optional[Set[int]]): Steps after which `callback` is called.
-        callback (Optional[Callable]): callback(step, latents (B, D) detached, step's mean weighted MSE, fit seconds).
+        callback (Optional[Callable]): callback(step, latents (B, *decoder.latent_shape) detached, step's mean
+            weighted MSE, fit seconds).
         decoder_optimizer (Optional[torch.optim.Optimizer]): Also fine-tune the decoder with it (B must be 1).
 
     Returns:
-        torch.Tensor: The fitted latents (B, latent_dim), detached.
+        torch.Tensor: The fitted latents (B, *decoder.latent_shape), detached.
     """
     num_subjects, num_voxels = img_u8.shape[0], img_u8.shape[1]
     if decoder_optimizer is not None and num_subjects != 1:
@@ -456,8 +581,8 @@ def fit_latents(
     out_dim = img_u8.shape[-1]
     callback_steps = callback_steps or set()
 
-    latents = nn.Parameter(torch.randn(num_subjects, decoder.latent_dim, device=device) * latent_init_std)
-    latent_opt = torch.optim.Adam([latents], lr=latent_lr)
+    latents = nn.Parameter(torch.randn(num_subjects, *decoder.latent_shape, device=device) * latent_init_std)
+    latent_opt = torch.optim.Adam([latents], lr=latent_lr, eps=LATENT_ADAM_EPS[decoder.latent_kind])
     rows = torch.arange(num_subjects, device=device)[:, None]
     fit_time = 0.0
 

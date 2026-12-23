@@ -5,8 +5,8 @@ intensity and class logits. Training learns the decoder and the training subject
 and labels. At test time the decoder is frozen and a new latent code is fitted to the subject's image alone. The
 segmentation is then read out from the same decoder with no labels involved.
 
-- `nisf_common.py`: the decoder (`NISFDecoder`) and its heads, its width for the budget, test-time latent fitting,
-  Dice and the full-volume evaluation.
+- `nisf_common.py`: the decoder (`NISFDecoder`) and its heads, its width for the budget, the latent grid, test-time
+  latent fitting, Dice and the full-volume evaluation.
 - `train.py`: auto-decoder training.
 - `train_heads.py`: the separate head stage (as MetaSeg's Phase 2A + 2B, see below).
 - `evaluate.py`: test-time latent fitting and evaluation for every training checkpoint.
@@ -22,6 +22,46 @@ and W&B logging from `../meta_learning/wandb_logging.py`. Both INR baselines the
     layer.
   - `mlp`: MetaSeg's head on the last sine layer, `Linear(h, h) → LeakyReLU(0.01) → Linear(h, 5)`, trained together
     with the decoder and latents.
+- **Latent grid variant** (`--latent_kind grid`, or `LATENT=grid` for the cluster job; added 2026-12-23, not run
+  on the cluster yet; all three jobs run locally on 2 subjects with tiny settings, for both heads). Each subject
+  gets a grid of codes instead of one code, and the decoder reads the code interpolated
+  (trilinearly) at each coordinate, next to the coordinate itself. Everything else is the same code path: decoder,
+  losses, training, separate heads, test-time fitting, validation.
+  - **Latent budget: 10% of the voxel count per subject** (`--latent_compression_factor 10`), so a subject's fitted
+    grid is a 10%-compressed representation of its volume, as the 10%-compressed Gaussian representations are. The
+    default is 32 channels on a 32 × 28 × 24 grid = 688,128 values, exactly 10%, with a grid point every ~7 voxels
+    along each axis. `--latent_dim` sets the channels and the grid shape follows:
+
+    | `--latent_dim` | grid | values | voxels between grid points | decoder width | decoder params |
+    |---|---|---|---|---|---|
+    | 8 | 52 × 45 × 37 | 692,640 (10.07%) | 4.4 | 413 | 689,298 |
+    | 16 | 41 × 35 × 30 | 688,800 (10.01%) | 5.6 | 412 | 689,277 |
+    | 32 (default) | 32 × 28 × 24 | 688,128 (10.00%) | 7.1 | 410 | 689,211 |
+    | 64 | 26 × 23 × 18 | 688,896 (10.01%) | 9.0 | 406 | 688,983 |
+
+    Fewer channels on a finer grid, or more on a coarser one, is an open choice; 32 is a middle value, not a tuned one.
+  - **Decoder budget: unchanged**, 10% of the voxel count without the segmentation head (689,211 parameters at 32
+    channels; `linear` head 2,055, `mlp` head 170,565). The decoder is shared and frozen at test time.
+  - **Adam epsilon 1e-15 for the grids** (1e-8 for vectors, as before). The losses are means over the sampled voxels
+    and a grid point only sees the voxels around it, so its gradients are orders of magnitude smaller than a
+    vector's. With 1e-8 the steps would shrink as the fit improves. Measured on an untrained decoder at full size
+    (250k voxels, residual 0.05): median gradient 7e-9 per grid value, already below 1e-8.
+  - **Carried over from the vector variant, not tuned for grids:** latent lr 1e-3, latent prior 0.1·mean(z²), init,
+    2048 epochs and 4096 fitting steps.
+  - **Storage.** `train_latest.pth` and each epoch checkpoint hold the 394 grids and their two Adam moments,
+    ~3.3 GB each, so `train_latest.pth` is now written at checkpoints and every 10 minutes instead of after every
+    epoch (`--latest_save_minutes`; this also applies to vector runs, where an interrupted job now loses up to
+    10 minutes). The head stage keeps the fitted training grids in half precision, ~2.7 GB per training checkpoint.
+    A whole run is ~31 GB: ~17 GB of training checkpoints and ~14 GB of fitted grids.
+  - **Speed and memory, measured locally against the vector version** (RTX 5070 laptop, 250k voxels per subject,
+    2026-12-23): a training step takes 1.13× as long, a fitting step 1.16×, a full-volume evaluation 1.11×, and the
+    number of subjects does not change the step time. On the GPU the grids and their Adam moments add ~3.2 GB and
+    the steps ~0.5 GB. Scaled from the vector runs on the cluster, that is ~12 h of training (`mlp` head ~15 h) at
+    ~18-21 GB, ~3.8 days of separate heads (limit 6 days) and ~4.5 h of validation. Not measured on the cluster.
+  - **Main risk, not tested:** a grid has enough room to carry a subject's labels during training, when the latents
+    are optimized with the labels. A grid fitted to the image alone at test time carries none of that, so the joint
+    head may transfer worse than with a vector. The separate head stage is trained on image-only fits and does not
+    have this problem.
 - **Separate head stage (`train_heads.py`, as MetaSeg's Phase 2A + 2B; added 2026-12-19).** The head trained with
   the decoder (the "joint" head) only sees training latents that were optimized with the labels. At test time,
   though, a latent is fitted to the image alone. So, as MetaSeg does, a second head is trained on the features of
@@ -85,6 +125,7 @@ From the repository root on the cluster (the Conda env, data and W&B settings ar
 ```bash
 bash src/baselines/nisf/slurm/submit.sh linear_head_v1          # paper version: training -> separate heads -> validation
 SEG_HEAD=mlp bash src/baselines/nisf/slurm/submit.sh mlp_head_v1   # MetaSeg-head version, in cf_10/mlp_head_v1
+LATENT=grid bash src/baselines/nisf/slurm/submit.sh grid_linear_head_v1   # latent grid (10% of the voxels per subject)
 SEPARATE_HEADS=0 bash src/baselines/nisf/slurm/submit.sh linear_head_v1   # without the separate head stage
 CF=50 bash src/baselines/nisf/slurm/submit.sh linear_head_v1    # another budget, in cf_50/linear_head_v1
 RUN=mlp_head_v1 HEADS_ARGS="--epochs 2048" sbatch src/baselines/nisf/slurm/heads.sbatch   # heads for one checkpoint
@@ -93,8 +134,8 @@ RUN=full_v1 EVAL_ARGS="--fit_decoder_lr 1e-5" sbatch src/baselines/nisf/slurm/va
 ```
 
 Outputs are in `<root>/cf_<CF>/<RUN>/`:
-- `train/`: `checkpoints/train_epoch_XXXX.pth` at epochs 0, 32, 128, 512, 2048, `train_latest.pth`, config and
-  metrics CSV.
+- `train/`: `checkpoints/train_epoch_XXXX.pth` at epochs 0, 32, 128, 512, 2048, `train_latest.pth` (written at
+  checkpoints and every 10 minutes), config and metrics CSV.
 - `heads/train_epoch_XXXX/`: the training subjects' image-only latents (`train_latents.pth`), one head per fitting step
   and number of passes (`head_tfXXXX_loopYYYY.pth`), the fitting and head logs.
 - `eval_val/` (or `eval_test/`): per-subject and summary CSVs.
