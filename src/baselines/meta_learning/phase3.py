@@ -75,6 +75,9 @@ Results are written under `<run_dir>/phase3/`:
     deviation of PSNR and Dice scores across all validation subjects for every checkpoint.
   - Optional debug NIfTI volumes and 4-row orthogonal middle-slice PNG comparisons are saved
     under `<run_dir>/phase3/<s1_stem>/images/` when `--enable_visualization` is flagged.
+  - BCSS only: `stage3_stitched_summary.csv`, the scores to report and to select on. The logits of overlapping
+    tiles are averaged per source image and one confusion matrix is accumulated over the split (bcss.StitchedScorer);
+    the per-tile scores above are only a rough view.
 ========================================================================================
 """
 
@@ -100,9 +103,12 @@ import tqdm
 import wandb
 import yaml
 
-from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, middle_slice_grid
+import bcss
+from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run
 
 torch.set_float32_matmul_precision('high')
+
+STITCHED_CSV = "stage3_stitched_summary.csv"
 
 
 @dataclass
@@ -133,6 +139,11 @@ class Stage3Config:
     pin_cached_memory: bool = True              # Pin uint8 validation volumes/masks in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_stage1_dirs: bool = False     # If True, skips Stage 1 folders that already have Phase 3 CSVs
+
+    dataset: str = "oasis"                      # Set from the run's Stage 1 config: "oasis" or "bcss"
+    bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
+    ignore_index: Optional[int] = None          # Label excluded from losses and metrics (BCSS: 255)
+    has_background: bool = True                 # Class 0 is background, not in the foreground Dice (BCSS: False)
 
     # Weights & Biases: metrics under "<eval_split>/", middle slices under "<eval_split>_images/" (one panel per
     # Stage 1 checkpoint, slider over T_f) and "<eval_split>_progress/" (one panel per subject at the largest T_f,
@@ -548,7 +559,10 @@ def evaluate_full_volume_across_heads(
     num_classes: int,
     amp_enabled: bool,
     chunk_size: int = 500_000,
-    return_volumes_for_last_head: bool = False
+    return_volumes_for_last_head: bool = False,
+    ignore_index: Optional[int] = None,
+    has_background: bool = True,
+    scorer: Optional[bcss.StitchedScorer] = None
 ) -> Tuple[float, float, List[Tuple[float, float, List[float]]], Optional[np.ndarray], Optional[np.ndarray]]:
     """
     Reconstructs 100% of the volume in chunks using the fine-tuned `f_theta` once per chunk,
@@ -567,6 +581,9 @@ def evaluate_full_volume_across_heads(
         chunk_size (int): Number of coordinates evaluated per forward chunk.
         return_volumes_for_last_head (bool): If True, returns the 3D reconstructed intensity volume
             and the 3D predicted label volume (from the final head in `heads_for_step`).
+        ignore_index (Optional[int]): Voxels with this true label count in no Dice, prediction included.
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
+        scorer (Optional[bcss.StitchedScorer]): Also gets every head's logits, under the key (T_f, head loops).
 
     Returns:
         Tuple containing:
@@ -606,7 +623,7 @@ def evaluate_full_volume_across_heads(
         sq_err_sum += F.mse_loss(pred_clamped, b_target_img, reduction='sum').item()
 
         if return_volumes_for_last_head:
-            recon_chunks.append(pred_clamped.squeeze(-1).cpu())
+            recon_chunks.append(pred_clamped.cpu())
 
         # Evaluate all Phase 2B heads trained for this T_f using the already-computed `feats`
         for h_idx, h_ckpt in enumerate(heads_for_step):
@@ -614,8 +631,12 @@ def evaluate_full_volume_across_heads(
                 logits = h_ckpt.seg_head(feats)
                 pred_cls = torch.argmax(logits, dim=-1).to(dtype=torch.uint8)
 
+            if scorer is not None:
+                scorer.add((h_ckpt.s2a_fit_steps, h_ckpt.s2b_head_loops), start, logits)
+
+            valid = (b_true_seg != ignore_index) if ignore_index is not None else None
             for c in range(num_classes):
-                pred_c = (pred_cls == c)
+                pred_c = (pred_cls == c) if valid is None else (pred_cls == c) & valid
                 true_c = (b_true_seg == c)
                 intersections[h_idx, c] += float((pred_c & true_c).sum().item())
                 cardinalities[h_idx, c] += float(pred_c.sum().item() + true_c.sum().item())
@@ -630,6 +651,10 @@ def evaluate_full_volume_across_heads(
     eps = 1e-6
     head_dice_results: List[Tuple[float, float, List[float]]] = []
     for h_idx in range(num_heads):
+        if not has_background:
+            per_cls, d_all, d_fg = bcss.dice_without_background(intersections[h_idx], cardinalities[h_idx])
+            head_dice_results.append((d_all, d_fg, per_cls))
+            continue
         per_cls_dices: List[float] = []
         for c in range(num_classes):
             if cardinalities[h_idx, c] == 0.0:
@@ -645,7 +670,7 @@ def evaluate_full_volume_across_heads(
     recon_vol_np: Optional[np.ndarray] = None
     pred_seg_vol_np: Optional[np.ndarray] = None
     if return_volumes_for_last_head:
-        recon_vol_np = torch.cat(recon_chunks, dim=0).view(*spatial_shape).numpy().astype(np.float32)
+        recon_vol_np = bcss.as_image_array(torch.cat(recon_chunks, dim=0), spatial_shape).astype(np.float32)
         pred_seg_vol_np = torch.cat(seg_chunks, dim=0).view(*spatial_shape).numpy().astype(np.uint8)
 
     return full_mse, full_psnr_db, head_dice_results, recon_vol_np, pred_seg_vol_np
@@ -981,6 +1006,9 @@ def evaluate_single_stage1_directory(
     )
 
     eval_records: List[Dict[str, Any]] = []
+    scorer: Optional[bcss.StitchedScorer] = None
+    if cfg.dataset == "bcss":
+        scorer = bcss.StitchedScorer(cached_val, num_classes, device)
 
     for subj_idx, subj in enumerate(
         tqdm.tqdm(cached_val, desc=f"Stage 3 [{s1_stem}] {cfg.eval_split} Subjects")
@@ -994,6 +1022,9 @@ def evaluate_single_stage1_directory(
 
         img_u8_gpu = subj.img_uint8.to(device, non_blocking=True)
         seg_u8_gpu = subj.seg_uint8.to(device, non_blocking=True)
+
+        if scorer is not None:
+            scorer.start_tile(subj_idx)
 
         # Reset f_theta to Stage 1 initialization theta^*
         with torch.no_grad():
@@ -1013,7 +1044,7 @@ def evaluate_single_stage1_directory(
             wandb_run is not None and cfg.wandb_mode != "disabled" and subj_idx < cfg.wandb_image_subjects
         )
         if log_images_subj:
-            gt_img_np = subj.img_uint8.view(*subj.spatial_shape).numpy().astype(np.float32) * (1.0 / 255.0)
+            gt_img_np = bcss.as_image_array(subj.img_uint8, subj.spatial_shape).astype(np.float32) * (1.0 / 255.0)
             gt_seg_np = subj.seg_uint8.view(*subj.spatial_shape).numpy()
 
         for step_idx in tqdm.tqdm(range(1, max_required_step + 1), desc=f"Fine-tuning subj {subj_idx}:"):
@@ -1076,7 +1107,10 @@ def evaluate_single_stage1_directory(
                         num_classes=num_classes,
                         amp_enabled=amp_enabled,
                         chunk_size=cfg.recon_chunk_size,
-                        return_volumes_for_last_head=should_vis_subj or log_images_subj
+                        return_volumes_for_last_head=should_vis_subj or log_images_subj,
+                        ignore_index=cfg.ignore_index,
+                        has_background=cfg.has_background,
+                        scorer=scorer
                     )
                 )
 
@@ -1123,13 +1157,11 @@ def evaluate_single_stage1_directory(
                     last_head = heads_at_step[-1]
                     _, last_dice_fg, _ = head_dice_list[-1]
                     image_key = f"{cfg.eval_split}_images/{subj.subject_id}/stage1_loop_{s1_loops:04d}"
-                    image_grid = middle_slice_grid(gt_img_np, recon_vol_np, gt_seg_np, pred_seg_vol_np)
+                    image_grid = bcss.evaluation_grid(gt_img_np, recon_vol_np, gt_seg_np, pred_seg_vol_np)
                     image_caption = (
                         f"{subj.subject_id} | T_o={s1_loops} | T_f={step_idx} | "
                         f"head loop {last_head.s2b_head_loops} | PSNR {full_psnr_db:.2f} dB | "
-                        f"Dice FG {last_dice_fg:.4f}. Rows: input, reconstruction, true labels "
-                        f"over input, predicted labels over input. Columns: middle slice along "
-                        f"axis 0, 1, 2."
+                        f"Dice FG {last_dice_fg:.4f}. {bcss.grid_caption(gt_seg_np)}"
                     )
                     wandb_run.log({
                         "stage2a_fit_steps": step_idx,
@@ -1161,6 +1193,23 @@ def evaluate_single_stage1_directory(
                         dice_fg=last_d_fg
                     )
 
+        if scorer is not None:
+            scorer.finish_tile()
+
+    if scorer is not None:
+        stitched_rows = [
+            {"eval_split": cfg.eval_split, "stage1_checkpoint": s1_stem, "stage1_dataset_loops": s1_loops,
+             "stage2a_fit_steps": fit_steps, "stage2b_head_loops": head_loops, "num_tiles": len(cached_val),
+             **bcss.stitched_columns(scores)}
+            for (fit_steps, head_loops), scores in sorted(scorer.scores().items())
+        ]
+        df_stitched = pd.DataFrame(stitched_rows)
+        df_stitched.to_csv(s3_s1_out_dir / STITCHED_CSV, index=False)
+        best = df_stitched.loc[df_stitched["stitched_mean_dice"].idxmax()]
+        print(f"Stitched per source image, best of {s1_stem}: T_f={int(best['stage2a_fit_steps'])}, "
+              f"HeadLoops={int(best['stage2b_head_loops'])} -> Dice {best['stitched_mean_dice']:.4f}, "
+              f"IoU {best['stitched_mean_iou']:.4f}")
+
     df_s1_eval = pd.DataFrame(eval_records)
     df_s1_eval.to_csv(s3_subj_csv_path, index=False)
 
@@ -1177,6 +1226,20 @@ def evaluate_single_stage1_directory(
     )
 
     return eval_records
+
+
+def log_stitched_metrics(wandb_run: Any, df_stitched: pd.DataFrame, split: str) -> None:
+    """
+    Logs the stitched scores (BCSS) under `<split>/`, against `stage1_dataset_loops`: for every T_f, the head trained
+    the longest, as in `log_stage1_eval_metrics`.
+    """
+    for s1_loops, df_s1 in df_stitched.groupby("stage1_dataset_loops", sort=True):
+        values: Dict[str, Any] = {"stage1_dataset_loops": int(s1_loops)}
+        for fit_steps, df_tf in df_s1.groupby("stage2a_fit_steps", sort=True):
+            row = df_tf.loc[df_tf["stage2b_head_loops"].idxmax()]
+            values[f"{split}/stitched_dice_tf{int(fit_steps):03d}"] = float(row["stitched_mean_dice"])
+            values[f"{split}/stitched_iou_tf{int(fit_steps):03d}"] = float(row["stitched_mean_iou"])
+        wandb_run.log(values)
 
 
 def log_stage1_eval_metrics(wandb_run: Any, df_summary: pd.DataFrame, split: str) -> None:
@@ -1234,20 +1297,26 @@ def run_stage3_evaluation_pipeline(
     if not phase2_root_dir.exists():
         raise FileNotFoundError(f"Phase 2 directory not found: {phase2_root_dir}")
 
-    split_dir = dataset_dir / cfg.eval_split
-    val_subject_dirs = discover_split_subjects(split_dir)
-    if not val_subject_dirs:
-        raise FileNotFoundError(f"No valid evaluation subjects found in {split_dir}")
+    if cfg.dataset == "bcss":
+        cached_val = bcss.load_split(dataset_dir, cfg.eval_split, cfg.bcss_ignored_codes,
+                                     max_tiles=cfg.max_eval_subjects, with_manifest=True,
+                                     pin_memory=cfg.pin_cached_memory)
+        bcss.StitchedScorer(cached_val, cfg.num_classes, device).check_overlaps()
+    else:
+        split_dir = dataset_dir / cfg.eval_split
+        val_subject_dirs = discover_split_subjects(split_dir)
+        if not val_subject_dirs:
+            raise FileNotFoundError(f"No valid evaluation subjects found in {split_dir}")
 
-    if cfg.max_eval_subjects > 0:
-        val_subject_dirs = val_subject_dirs[:cfg.max_eval_subjects]
-        print(f"Capped evaluation subjects to {len(val_subject_dirs)} via max_eval_subjects.")
+        if cfg.max_eval_subjects > 0:
+            val_subject_dirs = val_subject_dirs[:cfg.max_eval_subjects]
+            print(f"Capped evaluation subjects to {len(val_subject_dirs)} via max_eval_subjects.")
 
-    cached_val = preload_val_subjects_as_uint8(
-        val_subject_dirs,
-        clip_percentile=cfg.clip_percentile,
-        pin_memory=cfg.pin_cached_memory
-    )
+        cached_val = preload_val_subjects_as_uint8(
+            val_subject_dirs,
+            clip_percentile=cfg.clip_percentile,
+            pin_memory=cfg.pin_cached_memory
+        )
 
     if specific_stage1_ckpt is not None:
         s1_stem_clean = Path(specific_stage1_ckpt).stem
@@ -1299,6 +1368,7 @@ def run_stage3_evaluation_pipeline(
 
     coord_cache = CoordinateGridCache(device=device)
     master_eval_records: List[Dict[str, Any]] = []
+    stitched_tables: List[pd.DataFrame] = []
     master_subj_csv_path = phase3_root_dir / "stage3_all_subject_evaluations.csv"
     master_sum_csv_path = phase3_root_dir / "stage3_checkpoint_summary.csv"
 
@@ -1329,6 +1399,12 @@ def run_stage3_evaluation_pipeline(
                     split,
                 )
 
+            stitched_path = phase3_root_dir / s1_dir.name / STITCHED_CSV
+            if cfg.dataset == "bcss" and s1_records and stitched_path.exists():
+                stitched_tables.append(pd.read_csv(stitched_path))
+                log_stitched_metrics(wandb_run, stitched_tables[-1], split)
+                pd.concat(stitched_tables, ignore_index=True).to_csv(phase3_root_dir / STITCHED_CSV, index=False)
+
             if master_eval_records:
                 df_master = pd.DataFrame(master_eval_records)
                 df_master.to_csv(master_subj_csv_path, index=False)
@@ -1356,6 +1432,11 @@ def run_stage3_evaluation_pipeline(
             f"{split}_tables/checkpoint_summary": wandb.Table(
                 dataframe=build_summary_dataframe(pd.DataFrame(master_eval_records), num_classes=cfg.num_classes)
             )
+        })
+
+    if stitched_tables:
+        wandb_run.log({
+            f"{split}_tables/stitched_summary": wandb.Table(dataframe=pd.concat(stitched_tables, ignore_index=True))
         })
 
     wandb_run.finish(exit_code=1 if interrupted else 0)
@@ -1472,6 +1553,7 @@ if __name__ == '__main__':
         if k in Stage3Config.__dataclass_fields__ and v is not None
     }
     stage3_cfg = Stage3Config(**cfg_overrides)
+    bcss.configure(stage3_cfg, *bcss.metaseg_run_dataset(run_dir_path))
 
     run_stage3_evaluation_pipeline(
         dataset_dir=dataset_path,

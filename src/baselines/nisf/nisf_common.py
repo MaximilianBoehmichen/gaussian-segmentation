@@ -24,7 +24,8 @@ META_LEARNING_DIR = Path(__file__).resolve().parent.parent / "meta_learning"
 if str(META_LEARNING_DIR) not in sys.path:
     sys.path.append(str(META_LEARNING_DIR))
 
-from stage1 import (  # noqa: E402  (needs the path above)
+import bcss  # noqa: E402  (needs the path above)
+from stage1 import (  # noqa: E402
     CachedSubjectUint8,
     CoordinateGridCache,
     SineLayer,
@@ -34,14 +35,14 @@ from stage1 import (  # noqa: E402  (needs the path above)
     preload_subjects_as_uint8,
     weighted_reconstruction_loss,
 )
-from wandb_logging import add_wandb_arguments, init_run, log_row, middle_slice_grid, run_group  # noqa: E402
+from wandb_logging import add_wandb_arguments, init_run, log_row, run_group  # noqa: E402
 
 __all__ = [
-    "CachedSubjectUint8", "CoordinateGridCache", "DEFAULT_LATENT_DIM", "DEFAULT_WANDB_PROJECT", "LATENT_ADAM_EPS",
+    "CachedSubjectUint8", "CoordinateGridCache", "bcss", "load_subjects", "DEFAULT_LATENT_DIM", "DEFAULT_WANDB_PROJECT", "LATENT_ADAM_EPS",
     "LATENT_KINDS", "NISFDecoder", "SEG_HEADS", "add_wandb_arguments", "decoder_from_checkpoint",
     "decoder_param_count", "decoder_width_for_budget", "dice_counts", "dice_from_counts", "discover_split_subjects",
     "evaluate_full_volume", "fit_latents", "flush_metrics_csv", "init_run", "is_checkpoint_epoch",
-    "latent_grid_shape_for_budget", "load_separate_heads", "log_row", "make_seg_head", "middle_slice_grid",
+    "latent_grid_shape_for_budget", "load_separate_heads", "log_row", "make_seg_head",
     "geometric_steps", "sample_latent_grid", "select_checkpoints", "separate_heads_dir",
     "multiclass_focal_loss", "preload_subjects_as_uint8", "psnr_from_mse", "run_group",
     "weighted_reconstruction_loss",
@@ -67,10 +68,56 @@ DEFAULT_LATENT_DIM = {"vector": 128, "grid": 32}
 LATENT_ADAM_EPS = {"vector": 1e-8, "grid": 1e-15}
 
 
+def load_subjects(
+        dataset_dir: Path,
+        split: str,
+        train_config: Dict[str, Any],
+        names: Optional[Sequence[str]] = None,
+        max_subjects: int = -1,
+        pin_memory: bool = False,
+        for_evaluation: bool = False,
+) -> List[Any]:
+    """
+    Loads the subjects of a split (OASIS volumes or BCSS tiles, by the run's `dataset`) into CPU RAM.
+
+    Args:
+        dataset_dir (Path): Folder with train/ val/ test/.
+        split (str): The split.
+        train_config (Dict[str, Any]): Config of the training run (dataset, clip_percentile, ...).
+        names (Optional[Sequence[str]]): Exactly these subjects, in this order (None = the whole split).
+        max_subjects (int): Only the first subjects (<= 0: all).
+        pin_memory (bool): Pin the tensors.
+        for_evaluation (bool): BCSS: load the tiles' places in their source images, and check them.
+
+    Returns:
+        List[Any]: Subjects with subject_id, spatial_shape, img_uint8 (V, out_dim) and seg_uint8 (V,).
+    """
+    if train_config.get("dataset", "oasis") == "bcss":
+        tiles = bcss.load_split(dataset_dir, split, train_config["bcss_ignored_codes"], names=names,
+                                max_tiles=max_subjects, with_manifest=for_evaluation, pin_memory=pin_memory)
+        if for_evaluation:
+            bcss.StitchedScorer(tiles, train_config["num_classes"], torch.device("cpu")).check_overlaps()
+        return tiles
+
+    folders = discover_split_subjects(dataset_dir / split)
+    if not folders:
+        raise FileNotFoundError(f"No subjects found in {dataset_dir / split}")
+    if names is not None:
+        by_name = {p.name: p for p in folders}
+        missing = [s for s in names if s not in by_name]
+        if missing:
+            raise FileNotFoundError(f"{len(missing)} subjects of the run are not in {dataset_dir / split}: {missing[:5]}")
+        folders = [by_name[s] for s in names]
+    if max_subjects > 0:
+        folders = folders[:max_subjects]
+    return preload_subjects_as_uint8(folders, clip_percentile=train_config["clip_percentile"], pin_memory=pin_memory)
+
+
 def latent_grid_shape_for_budget(
         spatial_shape: Sequence[int],
         channels: int,
         latent_compression_factor: float,
+        budget_values: Optional[int] = None,
 ) -> Tuple[Tuple[int, ...], int, int]:
     """
     Finds the latent grid whose number of values, channels * g0 * g1 * g2, is closest to
@@ -81,6 +128,7 @@ def latent_grid_shape_for_budget(
         spatial_shape (Sequence[int]): Volume shape.
         channels (int): Size of the code at each grid point.
         latent_compression_factor (float): Voxels per latent value (10 = 10% of the voxel count).
+        budget_values (Optional[int]): Used instead of the voxel count, to size a grid as for another dataset.
 
     Returns:
         Tuple[Tuple[int, ...], int, int]: (grid shape, target number of values, actual number of values).
@@ -90,7 +138,7 @@ def latent_grid_shape_for_budget(
     if latent_compression_factor <= 0.0:
         raise ValueError("latent_compression_factor must be strictly positive.")
     num_voxels = math.prod(spatial_shape)
-    target = max(1, int(round(num_voxels / latent_compression_factor)))
+    target = max(1, int(round((budget_values or num_voxels) / latent_compression_factor)))
     scale = (target / (channels * num_voxels)) ** (1.0 / len(spatial_shape))     # grid points per voxel, per axis
     ideal = [s * scale for s in spatial_shape]
     options = [sorted({min(s, max(2, math.floor(v))), min(s, max(2, math.ceil(v)))})
@@ -105,22 +153,24 @@ def latent_grid_shape_for_budget(
 
 def sample_latent_grid(grid: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
     """
-    Trilinear interpolation of latent grids at coordinates. The coordinates -1 and 1 (the first and last voxel
+    Trilinear (2D: bilinear) interpolation of latent grids at coordinates. The coordinates -1 and 1 (the first and last voxel
     of an axis) are the first and last grid point of that axis.
 
     Args:
-        grid (torch.Tensor): Latent grids (B, C, g0, g1, g2), with g0, g1, g2 along the volume's axes 0, 1, 2.
-        coords (torch.Tensor): Coordinates in [-1, 1] of shape (B, M, 3), in the order of the volume's axes.
+        grid (torch.Tensor): Latent grids (B, C, g0, g1, g2), with g0, g1, g2 along the volume's axes 0, 1, 2
+            (images: (B, C, g0, g1)).
+        coords (torch.Tensor): Coordinates in [-1, 1] of shape (B, M, 3) or (B, M, 2), in the order of the axes.
 
     Returns:
         torch.Tensor: The codes at the coordinates (B, M, C), float32.
     """
     # grid_sample reads a coordinate as (x, y, z) = (last, middle, first) axis of the grid
-    points = coords.flip(-1)[:, :, None, None, :]                                # (B, M, 1, 1, 3)
+    in_dim = coords.shape[-1]
+    points = coords.flip(-1).view(*coords.shape[:2], *[1] * (in_dim - 1), in_dim)   # (B, M, 1, 1, 3) or (B, M, 1, 2)
     with torch.autocast(coords.device.type, enabled=False):
         codes = F.grid_sample(grid.float(), points.float(), mode="bilinear", padding_mode="border",
-                              align_corners=True)                                # (B, C, M, 1, 1)
-    return codes[..., 0, 0].transpose(1, 2)
+                              align_corners=True)                                # (B, C, M, 1, 1) or (B, C, M, 1)
+    return codes.flatten(2).transpose(1, 2)
 
 
 def decoder_param_count(
@@ -169,6 +219,7 @@ def decoder_width_for_budget(
         num_hidden_layers: int,
         in_dim: int = 3,
         out_dim: int = 1,
+        budget_values: Optional[int] = None,
 ) -> Tuple[int, int, int]:
     """
     Finds the decoder width whose parameter count is closest to (num_voxels * out_dim) / compression_factor.
@@ -182,6 +233,7 @@ def decoder_width_for_budget(
         num_hidden_layers (int): Number of sine layers L (>= 2).
         in_dim (int): Coordinate dimensionality.
         out_dim (int): Intensity channels.
+        budget_values (Optional[int]): Used instead of num_voxels * out_dim, to size a model as for another dataset.
 
     Returns:
         Tuple[int, int, int]: (hidden_dim, target_params, budget_params), budget_params without the seg layer.
@@ -194,7 +246,7 @@ def decoder_width_for_budget(
     def budget_params(width: int) -> int:
         return decoder_param_count(width, latent_dim, num_hidden_layers, 0, in_dim, out_dim, include_seg_head=False)
 
-    target = max(1, int(round(num_voxels * out_dim / compression_factor)))
+    target = max(1, int(round((budget_values or num_voxels * out_dim) / compression_factor)))
     a = float(num_hidden_layers - 1)
     b = float(in_dim + latent_dim + 1 + (num_hidden_layers - 1) + out_dim)
     c = float(out_dim - target)
@@ -271,7 +323,8 @@ class NISFDecoder(nn.Module):
             out_dim (int): Intensity channels.
             omega_0 (float): SIREN frequency factor.
             seg_head (str): "linear" or "mlp" (see SEG_HEADS).
-            latent_grid_shape (Optional[Sequence[int]]): Grid (g0, g1, g2) of a subject's latent; None = one vector.
+            latent_grid_shape (Optional[Sequence[int]]): Grid (g0, g1, g2), or (g0, g1) for images, of a subject's
+                latent; None = one vector.
         """
         if seg_head not in SEG_HEADS:
             raise ValueError(f"seg_head must be one of {SEG_HEADS}, got {seg_head!r}")
@@ -402,7 +455,12 @@ def psnr_from_mse(mse: float) -> float:
     return 10.0 * math.log10(1.0 / mse) if mse > 0.0 else 100.0
 
 
-def dice_counts(pred: torch.Tensor, target: torch.Tensor, num_classes: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def dice_counts(
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        num_classes: int,
+        ignore_index: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Per-class Dice counts of a set of voxels.
 
@@ -410,10 +468,14 @@ def dice_counts(pred: torch.Tensor, target: torch.Tensor, num_classes: int) -> T
         pred (torch.Tensor): Predicted labels (N,), long.
         target (torch.Tensor): True labels (N,), long.
         num_classes (int): Number of classes C.
+        ignore_index (Optional[int]): Voxels with this true label are left out, prediction included.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: Intersections |P_c ∩ T_c| and cardinalities |P_c| + |T_c|, each (C,) float64.
     """
+    if ignore_index is not None:
+        valid = target != ignore_index
+        pred, target = pred[valid], target[valid]
     inter = torch.bincount(target[pred == target], minlength=num_classes)[:num_classes]
     card = (
         torch.bincount(pred, minlength=num_classes)[:num_classes]
@@ -422,7 +484,11 @@ def dice_counts(pred: torch.Tensor, target: torch.Tensor, num_classes: int) -> T
     return inter.to(torch.float64), card.to(torch.float64)
 
 
-def dice_from_counts(inter: np.ndarray, card: np.ndarray) -> Tuple[List[float], float, float]:
+def dice_from_counts(
+        inter: np.ndarray,
+        card: np.ndarray,
+        has_background: bool = True,
+) -> Tuple[List[float], float, float]:
     """
     Dice per class, over all classes and over the foreground classes, from accumulated counts.
     Like MetaSeg's Phase 3, a class absent from both prediction and ground truth scores 1.0.
@@ -430,10 +496,13 @@ def dice_from_counts(inter: np.ndarray, card: np.ndarray) -> Tuple[List[float], 
     Args:
         inter (np.ndarray): Intersections per class (C,).
         card (np.ndarray): Cardinalities per class (C,).
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
 
     Returns:
         Tuple[List[float], float, float]: (per-class Dice, mean Dice, mean foreground Dice).
     """
+    if not has_background:
+        return bcss.dice_without_background(inter, card)
     eps = 1e-6
     per_class = [1.0 if c == 0.0 else float((2.0 * i + eps) / (c + eps)) for i, c in zip(inter, card)]
     dice_all = float(np.mean(per_class))
@@ -454,6 +523,9 @@ def evaluate_full_volume(
         chunk_size: int = 500_000,
         return_volumes: bool = False,
         extra_seg_heads: Optional[Dict[str, nn.Module]] = None,
+        ignore_index: Optional[int] = None,
+        has_background: bool = True,
+        logits_callback: Optional[Callable[[str, int, torch.Tensor], None]] = None,
 ) -> Dict[str, Any]:
     """
     Decodes every voxel of one subject in chunks: PSNR of the intensities (clamped to [0, 1]) and Dice
@@ -472,6 +544,10 @@ def evaluate_full_volume(
         chunk_size (int): Voxels per forward pass.
         return_volumes (bool): Also return the reconstructed and predicted volumes (CPU numpy).
         extra_seg_heads (Optional[Dict[str, nn.Module]]): Further segmentation heads on the decoder's features, by name.
+        ignore_index (Optional[int]): Voxels with this true label count in no Dice, prediction included.
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
+        logits_callback (Optional[Callable]): Called with (head name, "" for the decoder's own; first voxel; logits)
+            for every chunk.
 
     Returns:
         Dict[str, Any]: full_vol_mse, full_vol_psnr_db, full_vol_dice_all, full_vol_dice_fg, dice_per_class,
@@ -499,19 +575,22 @@ def evaluate_full_volume(
         target_img = img_u8[start:end].float() * (1.0 / 255.0)
         sq_err_sum += (pred_img - target_img).pow(2).sum(dtype=torch.float64)
         if return_volumes:
-            recon_chunks.append(pred_img.squeeze(-1).cpu())
+            recon_chunks.append(pred_img.cpu())
 
         target_cls = seg_u8[start:end].long()
         for k, head_logits in logits.items():
             pred_cls = head_logits.argmax(dim=-1)
-            c_inter, c_card = dice_counts(pred_cls, target_cls, num_classes)
+            if logits_callback is not None:
+                logits_callback(k, start, head_logits)
+            c_inter, c_card = dice_counts(pred_cls, target_cls, num_classes, ignore_index)
             inter[k] += c_inter
             card[k] += c_card
             if return_volumes:
                 seg_chunks[k].append(pred_cls.to(torch.uint8).cpu())
 
     def _head_result(k: str) -> Dict[str, Any]:
-        per_class, dice_all, dice_fg = dice_from_counts(inter[k].cpu().numpy(), card[k].cpu().numpy())
+        per_class, dice_all, dice_fg = dice_from_counts(inter[k].cpu().numpy(), card[k].cpu().numpy(),
+                                                         has_background)
         out: Dict[str, Any] = {"full_vol_dice_all": dice_all, "full_vol_dice_fg": dice_fg, "dice_per_class": per_class}
         if return_volumes:
             out["pred_seg_vol"] = torch.cat(seg_chunks[k]).view(*spatial_shape).numpy().astype(np.uint8)
@@ -521,7 +600,7 @@ def evaluate_full_volume(
     result: Dict[str, Any] = {"full_vol_mse": mse, "full_vol_psnr_db": psnr_from_mse(mse), **_head_result("")}
     result["extra_heads"] = {k: _head_result(k) for k in heads if k != ""}
     if return_volumes:
-        result["recon_vol"] = torch.cat(recon_chunks).view(*spatial_shape).numpy().astype(np.float32)
+        result["recon_vol"] = bcss.as_image_array(torch.cat(recon_chunks), spatial_shape).astype(np.float32)
     return result
 
 

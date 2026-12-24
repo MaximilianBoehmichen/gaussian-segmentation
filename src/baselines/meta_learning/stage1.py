@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+import bcss
 from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row, run_group
 
 torch.set_float32_matmul_precision('high')
@@ -29,6 +30,11 @@ class Stage1Config:
     sample_prop: float = 0.25  # Proportion of voxels (0 < x <= 1) sampled per inner step
     max_train_subjects: int = -1  # Number of training subjects used (-1 uses all available subjects)
     num_classes: int = 5  # aligned_seg4.nii.gz classes: 0 (bg), 1, 2, 3, 4
+    dataset: str = "oasis"  # "oasis" or "bcss"; for BCSS, bcss.configure sets the fields that differ
+    bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
+    ignore_index: Optional[int] = None  # Label excluded from the focal loss and the Dice (BCSS: 255)
+    has_background: bool = True  # Class 0 is background, left out of the foreground Dice (BCSS: False)
+    budget_values: Optional[int] = None  # Size the compression factor refers to (None = voxels * out_dim)
     seed: int = 42
 
     # Architecture (hidden_dim is derived automatically from compression_factor)
@@ -108,7 +114,8 @@ def calculate_siren_width_from_compression(
         in_dim: int,
         out_dim: int,
         num_hidden_layers: int,
-        compression_factor: float
+        compression_factor: float,
+        budget_values: Optional[int] = None
 ) -> Tuple[int, int, int]:
     """
     Calculates the hidden layer width h of the SIREN reconstruction backbone f_theta
@@ -121,6 +128,7 @@ def calculate_siren_width_from_compression(
         out_dim (int): Output signal channels D (e.g., 1).
         num_hidden_layers (int): Number of hidden sine layers L (must be >= 2).
         compression_factor (float): Desired ratio of original volume parameters to f_theta parameters.
+        budget_values (Optional[int]): Used instead of num_voxels * out_dim, to size a model as for another dataset.
 
     Returns:
         Tuple[int, int, int]:
@@ -133,7 +141,7 @@ def calculate_siren_width_from_compression(
     if compression_factor <= 0.0:
         raise ValueError("compression_factor must be strictly positive.")
 
-    original_params = num_voxels * out_dim
+    original_params = num_voxels * out_dim if budget_values is None else budget_values
     target_params = max(1, int(round(original_params / compression_factor)))
 
     a = float(num_hidden_layers - 1)
@@ -376,7 +384,8 @@ def weighted_reconstruction_loss(
 def multiclass_focal_loss(
         logits: torch.Tensor,
         targets: torch.Tensor,
-        gamma: float = 3.0
+        gamma: float = 3.0,
+        ignore_index: Optional[int] = None
 ) -> torch.Tensor:
     """
     Computes multiclass focal classification loss.
@@ -385,10 +394,17 @@ def multiclass_focal_loss(
         logits (torch.Tensor): Predicted unnormalized class logits of shape (N, C).
         targets (torch.Tensor): Ground truth integer class labels of shape (N,) with dtype torch.long.
         gamma (float): Focal loss focusing parameter.
+        ignore_index (Optional[int]): Targets with this label have no loss and no gradient; the mean is over
+            the others (0, still connected to the graph, if there are none).
 
     Returns:
         torch.Tensor: Scalar mean focal loss of shape ().
     """
+    valid: Optional[torch.Tensor] = None
+    if ignore_index is not None:
+        valid = targets != ignore_index
+        targets = torch.where(valid, targets, torch.zeros_like(targets))
+
     log_probs = F.log_softmax(logits.float(), dim=-1)
     probs = torch.exp(log_probs)
 
@@ -396,11 +412,18 @@ def multiclass_focal_loss(
     target_probs = probs.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
 
     focal_weight = (1.0 - target_probs).pow(gamma)
+    if valid is not None:
+        return (-focal_weight * target_log_probs * valid).sum() / valid.sum().clamp(min=1)
     return (-focal_weight * target_log_probs).mean()
 
 
 @torch.no_grad()
-def batch_dice_counts(pred_labels: torch.Tensor, true_labels: torch.Tensor, num_classes: int) -> torch.Tensor:
+def batch_dice_counts(
+        pred_labels: torch.Tensor,
+        true_labels: torch.Tensor,
+        num_classes: int,
+        ignore_index: Optional[int] = None
+) -> torch.Tensor:
     """
     Per-class Dice counts of a batch of voxels, to be summed over batches before computing Dice.
 
@@ -408,29 +431,36 @@ def batch_dice_counts(pred_labels: torch.Tensor, true_labels: torch.Tensor, num_
         pred_labels (torch.Tensor): Predicted integer labels of shape (N,).
         true_labels (torch.Tensor): Ground truth integer labels of shape (N,).
         num_classes (int): Number of segmentation classes C.
+        ignore_index (Optional[int]): Voxels with this true label are left out, prediction included.
 
     Returns:
         torch.Tensor: (2, C) int64 tensor on the labels' device: intersections, then |pred| + |true|.
     """
     pred_labels = pred_labels.reshape(-1).long()
     true_labels = true_labels.reshape(-1).long()
+    if ignore_index is not None:
+        valid = true_labels != ignore_index
+        pred_labels, true_labels = pred_labels[valid], true_labels[valid]
     intersection = torch.bincount(true_labels[pred_labels == true_labels], minlength=num_classes)
     cardinality = (torch.bincount(pred_labels, minlength=num_classes)
                    + torch.bincount(true_labels, minlength=num_classes))
     return torch.stack([intersection[:num_classes], cardinality[:num_classes]])
 
 
-def dice_from_count_tensor(counts: torch.Tensor) -> Tuple[List[float], float, float]:
+def dice_from_count_tensor(counts: torch.Tensor, has_background: bool = True) -> Tuple[List[float], float, float]:
     """
     Dice per class and macro averages from summed `batch_dice_counts` (a class absent from both scores 1).
 
     Args:
         counts (torch.Tensor): (2, C) intersections and cardinalities.
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
 
     Returns:
         Tuple[List[float], float, float]: Dice per class, mean over all classes, mean over foreground classes 1..C-1.
     """
     inter, card = counts.detach().double().cpu().unbind(0)
+    if not has_background:
+        return bcss.dice_without_background(inter.tolist(), card.tolist())
     per_class = [1.0 if c == 0 else float(2.0 * i / c) for i, c in zip(inter.tolist(), card.tolist())]
     dice_all = float(np.mean(per_class))
     dice_fg = float(np.mean(per_class[1:])) if len(per_class) > 1 else dice_all
@@ -680,7 +710,7 @@ def execute_stochastic_inner_steps(
             l_recon = weighted_reconstruction_loss(
                 pred_img, b_img, cfg.bg_recon_weight, cfg.bg_threshold
             )
-            l_cls = multiclass_focal_loss(seg_logits, b_seg, gamma=cfg.focal_gamma)
+            l_cls = multiclass_focal_loss(seg_logits, b_seg, gamma=cfg.focal_gamma, ignore_index=cfg.ignore_index)
             l_reg = model.compute_siren_regularization(
                 l2_weight=cfg.l2_reg_weight,
                 bound_excess_weight=cfg.bound_excess_weight,
@@ -689,7 +719,9 @@ def execute_stochastic_inner_steps(
             l_inner = l_recon + l_cls + l_reg
 
         if dice_counts is not None:
-            dice_counts += batch_dice_counts(seg_logits.detach().argmax(dim=-1), b_seg, seg_logits.shape[-1])
+            dice_counts += batch_dice_counts(
+                seg_logits.detach().argmax(dim=-1), b_seg, seg_logits.shape[-1], cfg.ignore_index
+            )
 
         if is_cuda:
             fwd_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2)
@@ -771,19 +803,23 @@ def run_stage1_training(
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    train_subjects = discover_split_subjects(dataset_dir / "train")
-    if not train_subjects:
-        raise FileNotFoundError(f"No valid training subjects found in {dataset_dir / 'train'}")
+    if cfg.dataset == "bcss":
+        cached_train = bcss.load_split(dataset_dir, "train", cfg.bcss_ignored_codes, max_tiles=cfg.max_train_subjects,
+                                       pin_memory=cfg.pin_cached_memory)
+    else:
+        train_subjects = discover_split_subjects(dataset_dir / "train")
+        if not train_subjects:
+            raise FileNotFoundError(f"No valid training subjects found in {dataset_dir / 'train'}")
 
-    if cfg.max_train_subjects > 0:
-        train_subjects = train_subjects[:cfg.max_train_subjects]
-        print(f"Capped training subjects to {len(train_subjects)} via max_train_subjects.")
+        if cfg.max_train_subjects > 0:
+            train_subjects = train_subjects[:cfg.max_train_subjects]
+            print(f"Capped training subjects to {len(train_subjects)} via max_train_subjects.")
 
-    cached_train = preload_subjects_as_uint8(
-        train_subjects,
-        clip_percentile=cfg.clip_percentile,
-        pin_memory=cfg.pin_cached_memory
-    )
+        cached_train = preload_subjects_as_uint8(
+            train_subjects,
+            clip_percentile=cfg.clip_percentile,
+            pin_memory=cfg.pin_cached_memory
+        )
     train_subject_ids = [s.subject_id for s in cached_train]
 
     spatial_shape = cached_train[0].spatial_shape
@@ -795,7 +831,8 @@ def run_stage1_training(
         in_dim=cfg.in_dim,
         out_dim=cfg.out_dim,
         num_hidden_layers=cfg.num_hidden_layers,
-        compression_factor=cfg.compression_factor
+        compression_factor=cfg.compression_factor,
+        budget_values=cfg.budget_values
     )
 
     model = MetaSegINR(
@@ -1056,7 +1093,7 @@ def run_stage1_training(
             last_mean_reg = loop_reg_loss / num_train
             last_total_inner = last_mean_recon + last_mean_cls + last_mean_reg
             # Dice of the inner steps' predictions on their voxel batches, over all subjects of the loop
-            _, loop_dice_all, loop_dice_fg = dice_from_count_tensor(loop_dice_counts)
+            _, loop_dice_all, loop_dice_fg = dice_from_count_tensor(loop_dice_counts, cfg.has_background)
 
             is_ckpt_loop = is_power_of_two_checkpoint(
                 loop_idx, cfg.min_checkpoint_loop, cfg.max_dataset_loops
@@ -1181,7 +1218,7 @@ if __name__ == '__main__':
     parser.add_argument(
         "--output_path",
         type=str,
-        default="/vol/miltank/projects/L2R/projects/OASIS_METASEG",
+        default="/vol/miltank/projects/stol_gaussian_representations/results/OASIS/metaseg",
         help="Base output path where compression-specific and datetime-stamped folders will be saved."
     )
     parser.add_argument(
@@ -1254,6 +1291,7 @@ if __name__ == '__main__':
              "Lets a job script know the folder in advance; ignored with --resume_from."
     )
 
+    bcss.add_dataset_arguments(parser)
     add_wandb_arguments(parser)
 
     args = parser.parse_args()
@@ -1272,6 +1310,7 @@ if __name__ == '__main__':
         if k in Stage1Config.__dataclass_fields__ and v is not None
     }
     stage1_cfg = Stage1Config(**cfg_overrides)
+    bcss.configure(stage1_cfg, stage1_cfg.dataset, args.bcss_ignored_codes)
 
     resume_ckpt = Path(args.resume_from) if args.resume_from is not None else None
     run_stage1_training(

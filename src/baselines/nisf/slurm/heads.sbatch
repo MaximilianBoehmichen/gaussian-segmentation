@@ -17,7 +17,7 @@
 #
 #   HEADS_ARGS   extra train_heads.py arguments, e.g. HEADS_ARGS="--epochs 2048" for the last checkpoint only
 
-OUT_ROOT="${OUT_ROOT:-/vol/miltank/projects/L2R/projects/OASIS_NISF}"
+MODEL_TYPE=nisf
 EXISTING_RUN_ONLY=1
 source "${SLURM_SUBMIT_DIR:-.}/src/baselines/meta_learning/slurm/common.sh" || exit 2
 NISF=src/baselines/nisf

@@ -20,6 +20,7 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+import bcss
 from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row
 
 torch.set_float32_matmul_precision('high')
@@ -48,6 +49,11 @@ class Stage2BConfig:
     pin_cached_memory: bool = True              # Pin uint8 segmentation tensors in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_checkpoints: bool = True      # Skip Stage 2A checkpoints whose Phase 2B outputs are already complete
+
+    dataset: str = "oasis"                      # Set from the run's Stage 1 config: "oasis" or "bcss"
+    bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
+    ignore_index: Optional[int] = None          # Label excluded from losses and metrics (BCSS: 255)
+    has_background: bool = True                 # Class 0 is background, not in the foreground Dice (BCSS: False)
 
     # Weights & Biases (one W&B run per Stage 2A checkpoint)
     wandb_project: str = DEFAULT_WANDB_PROJECT
@@ -239,7 +245,8 @@ class MetaSegINR(nn.Module):
 def multiclass_focal_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
-    gamma: float = 3.0
+    gamma: float = 3.0,
+    ignore_index: Optional[int] = None
 ) -> torch.Tensor:
     """
     Computes multiclass focal classification loss as defined in Eq. (2) of MetaSeg.
@@ -248,10 +255,16 @@ def multiclass_focal_loss(
         logits (torch.Tensor): Predicted unnormalized class logits of shape (N, C).
         targets (torch.Tensor): Ground truth integer class labels of shape (N,) with dtype torch.long.
         gamma (float): Focal loss focusing parameter.
+        ignore_index (Optional[int]): Targets with this label have no loss and no gradient (see stage1.py).
 
     Returns:
         torch.Tensor: Scalar mean focal loss of shape ().
     """
+    valid: Optional[torch.Tensor] = None
+    if ignore_index is not None:
+        valid = targets != ignore_index
+        targets = torch.where(valid, targets, torch.zeros_like(targets))
+
     log_probs = F.log_softmax(logits.float(), dim=-1)
     probs = torch.exp(log_probs)
 
@@ -259,6 +272,8 @@ def multiclass_focal_loss(
     target_probs = probs.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
 
     focal_weight = (1.0 - target_probs).pow(gamma)
+    if valid is not None:
+        return (-focal_weight * target_log_probs * valid).sum() / valid.sum().clamp(min=1)
     return (-focal_weight * target_log_probs).mean()
 
 
@@ -266,7 +281,9 @@ def multiclass_focal_loss(
 def compute_macro_dice_scores(
     pred_labels: torch.Tensor,
     true_labels: torch.Tensor,
-    num_classes: int = 5
+    num_classes: int = 5,
+    ignore_index: Optional[int] = None,
+    has_background: bool = True
 ) -> Tuple[float, float]:
     """
     Computes macro-averaged Dice similarity coefficients both across all classes (0..C-1)
@@ -276,6 +293,8 @@ def compute_macro_dice_scores(
         pred_labels (torch.Tensor): Predicted integer labels of shape (N,).
         true_labels (torch.Tensor): Ground truth integer labels of shape (N,).
         num_classes (int): Total number of segmentation classes C.
+        ignore_index (Optional[int]): Voxels with this true label are left out, prediction included.
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
 
     Returns:
         Tuple[float, float]:
@@ -284,6 +303,14 @@ def compute_macro_dice_scores(
     """
     dices: List[float] = []
     eps = 1e-6
+
+    if ignore_index is not None:
+        valid = true_labels != ignore_index
+        pred_labels, true_labels = pred_labels[valid], true_labels[valid]
+    if not has_background:
+        inter = torch.bincount(true_labels[pred_labels == true_labels], minlength=num_classes)
+        card = torch.bincount(pred_labels, minlength=num_classes) + torch.bincount(true_labels, minlength=num_classes)
+        return bcss.dice_without_background(inter.tolist(), card.tolist())[1:]
 
     for c in range(num_classes):
         pred_c = (pred_labels == c)
@@ -309,7 +336,9 @@ def predict_full_volume_segmentation_and_dice(
     num_classes: int,
     amp_enabled: bool,
     chunk_size: int = 500_000,
-    return_volume: bool = False
+    return_volume: bool = False,
+    ignore_index: Optional[int] = None,
+    has_background: bool = True
 ) -> Tuple[float, float, Optional[np.ndarray]]:
     """
     Evaluates the frozen subject backbone `f_{theta_j^*}` and current segmentation head `g_phi`
@@ -325,6 +354,8 @@ def predict_full_volume_segmentation_and_dice(
         amp_enabled (bool): Whether bfloat16 autocast is active.
         chunk_size (int): Number of coordinates evaluated per forward chunk.
         return_volume (bool): If True, materializes and returns the 3D uint8 predicted label array.
+        ignore_index (Optional[int]): Voxels with this true label are left out, prediction included.
+        has_background (bool): False = every class is a real one, see bcss.dice_without_background.
 
     Returns:
         Tuple[float, float, Optional[np.ndarray]]:
@@ -349,8 +380,9 @@ def predict_full_volume_segmentation_and_dice(
             logits = model.forward_seg_from_features(feats)
             pred_cls = torch.argmax(logits, dim=-1).to(dtype=torch.uint8)
 
+        valid = (b_true != ignore_index) if ignore_index is not None else None
         for c in range(num_classes):
-            pred_c = (pred_cls == c)
+            pred_c = (pred_cls == c) if valid is None else (pred_cls == c) & valid
             true_c = (b_true == c)
             intersections[c] += float((pred_c & true_c).sum().item())
             cardinalities[c] += float(pred_c.sum().item() + true_c.sum().item())
@@ -366,6 +398,8 @@ def predict_full_volume_segmentation_and_dice(
     ]
     full_dice_all = float(np.mean(dices))
     full_dice_fg = float(np.mean(dices[1:])) if num_classes > 1 else full_dice_all
+    if not has_background:
+        _, full_dice_all, full_dice_fg = bcss.dice_without_background(intersections, cardinalities)
 
     pred_vol_np: Optional[np.ndarray] = None
     if return_volume:
@@ -671,6 +705,7 @@ def process_single_stage2a_checkpoint(
         loop_focal_loss = 0.0
         loop_batch_dice_all = 0.0
         loop_batch_dice_fg = 0.0
+        loop_dice_batches = 0
         loop_fwd_vram_mb = 0.0
         loop_bwd_vram_mb = 0.0
 
@@ -708,7 +743,8 @@ def process_single_stage2a_checkpoint(
                 with torch.no_grad():
                     penultimate_feats = model.forward_features(b_coords)
                 seg_logits = model.forward_seg_from_features(penultimate_feats)
-                l_cls = multiclass_focal_loss(seg_logits, b_seg, gamma=cfg.focal_gamma)
+                l_cls = multiclass_focal_loss(seg_logits, b_seg, gamma=cfg.focal_gamma,
+                                              ignore_index=cfg.ignore_index)
 
             if is_cuda:
                 fwd_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2)
@@ -726,11 +762,15 @@ def process_single_stage2a_checkpoint(
 
             with torch.no_grad():
                 pred_cls = torch.argmax(seg_logits.detach(), dim=-1)
-                b_dice_all, b_dice_fg = compute_macro_dice_scores(pred_cls, b_seg, cfg.num_classes)
+                b_dice_all, b_dice_fg = compute_macro_dice_scores(
+                    pred_cls, b_seg, cfg.num_classes, cfg.ignore_index, cfg.has_background
+                )
 
             loop_focal_loss += float(l_cls.item())
-            loop_batch_dice_all += b_dice_all
-            loop_batch_dice_fg += b_dice_fg
+            if not math.isnan(b_dice_all):   # NaN: no labelled voxel in the batch
+                loop_batch_dice_all += b_dice_all
+                loop_batch_dice_fg += b_dice_fg
+                loop_dice_batches += 1
             total_head_steps += 1
 
         if is_cuda:
@@ -744,8 +784,8 @@ def process_single_stage2a_checkpoint(
 
         num_subjs = len(active_subject_ids)
         mean_focal = loop_focal_loss / num_subjs
-        mean_b_dice_all = loop_batch_dice_all / num_subjs
-        mean_b_dice_fg = loop_batch_dice_fg / num_subjs
+        mean_b_dice_all = loop_batch_dice_all / max(1, loop_dice_batches)
+        mean_b_dice_fg = loop_batch_dice_fg / max(1, loop_dice_batches)
 
         is_ckpt_loop = loop_idx in ckpt_loop_set
         ckpt_fname = f"stage2b_loop_{loop_idx:04d}.pth" if is_ckpt_loop else ""
@@ -781,7 +821,9 @@ def process_single_stage2a_checkpoint(
                     num_classes=cfg.num_classes,
                     amp_enabled=amp_enabled,
                     chunk_size=cfg.infer_chunk_size,
-                    return_volume=should_vis_subj
+                    return_volume=should_vis_subj,
+                    ignore_index=cfg.ignore_index,
+                    has_background=cfg.has_background
                 )
                 full_dices_all_list.append(f_dice_all)
                 full_dices_fg_list.append(f_dice_fg)
@@ -800,8 +842,8 @@ def process_single_stage2a_checkpoint(
                         full_dice_fg=f_dice_fg
                     )
 
-            mean_full_dice_all_val = round(float(np.mean(full_dices_all_list)), 4)
-            mean_full_dice_fg_val = round(float(np.mean(full_dices_fg_list)), 4)
+            mean_full_dice_all_val = round(bcss.nan_mean(full_dices_all_list), 4)
+            mean_full_dice_fg_val = round(bcss.nan_mean(full_dices_fg_list), 4)
 
         row_dict: Dict[str, Any] = {
             "stage1_checkpoint": s1_stem,
@@ -969,11 +1011,18 @@ def run_stage2b_pipeline(
     first_s2a_data = torch.load(s2a_tasks[0][1], map_location="cpu", weights_only=False)
     train_subject_ids: List[str] = list(first_s2a_data["train_subject_ids"])
 
-    cached_segs = preload_segmentations_as_uint8(
-        dataset_dir=dataset_dir,
-        subject_ids=train_subject_ids,
-        pin_memory=cfg.pin_cached_memory
-    )
+    del first_s2a_data
+
+    if cfg.dataset == "bcss":
+        tiles = bcss.load_split(dataset_dir, "train", cfg.bcss_ignored_codes, names=train_subject_ids,
+                                with_images=False, pin_memory=cfg.pin_cached_memory)
+        cached_segs = {t.subject_id: t for t in tiles}
+    else:
+        cached_segs = preload_segmentations_as_uint8(
+            dataset_dir=dataset_dir,
+            subject_ids=train_subject_ids,
+            pin_memory=cfg.pin_cached_memory
+        )
 
     config_file_path = phase2_root_dir / "stage2b_config.yml"
     with open(config_file_path, "w") as f:
@@ -1138,6 +1187,7 @@ if __name__ == '__main__':
         if k in Stage2BConfig.__dataclass_fields__ and v is not None
     }
     stage2b_cfg = Stage2BConfig(**cfg_overrides)
+    bcss.configure(stage2b_cfg, *bcss.metaseg_run_dataset(run_dir_path))
 
     run_stage2b_pipeline(
         dataset_dir=dataset_path,

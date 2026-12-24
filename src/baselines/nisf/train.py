@@ -61,17 +61,17 @@ from nisf_common import (
     NISFDecoder,
     SEG_HEADS,
     add_wandb_arguments,
+    bcss,
     decoder_width_for_budget,
     dice_counts,
     dice_from_counts,
-    discover_split_subjects,
     flush_metrics_csv,
     init_run,
     is_checkpoint_epoch,
     latent_grid_shape_for_budget,
     log_row,
     multiclass_focal_loss,
-    preload_subjects_as_uint8,
+    load_subjects,
     psnr_from_mse,
     run_group,
     weighted_reconstruction_loss,
@@ -94,6 +94,11 @@ class NISFTrainConfig:
     out_dim: int = 1
     num_classes: int = 5                        # aligned_seg4.nii.gz classes: 0 (bg), 1, 2, 3, 4
     max_train_subjects: int = -1                # -1 = all training subjects
+    dataset: str = "oasis"                      # "oasis" or "bcss"; for BCSS, bcss.configure sets the fields that differ
+    bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
+    ignore_index: Optional[int] = None          # Label excluded from the focal loss and the Dice (BCSS: 255)
+    has_background: bool = True                 # Class 0 is background, not in the foreground Dice (BCSS: False)
+    budget_values: Optional[int] = None         # Size both compression factors refer to (None = the subject's own)
     seed: int = 42
 
     # Optimization
@@ -227,13 +232,7 @@ def run_training(
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
 
-    train_subjects = discover_split_subjects(dataset_dir / "train")
-    if not train_subjects:
-        raise FileNotFoundError(f"No training subjects found in {dataset_dir / 'train'}")
-    if cfg.max_train_subjects > 0:
-        train_subjects = train_subjects[:cfg.max_train_subjects]
-
-    cached = preload_subjects_as_uint8(train_subjects, clip_percentile=cfg.clip_percentile, pin_memory=False)
+    cached = load_subjects(dataset_dir, "train", asdict(cfg), max_subjects=cfg.max_train_subjects)
     spatial_shape = cached[0].spatial_shape
     if any(s.spatial_shape != spatial_shape for s in cached):
         raise ValueError("All training volumes must have the same shape")
@@ -242,7 +241,7 @@ def run_training(
     num_voxels = int(np.prod(spatial_shape))
 
     data_device = device if cfg.data_on_gpu else torch.device("cpu")
-    img_all = torch.stack([s.img_uint8.view(-1) for s in cached]).to(data_device)   # (N, V) uint8
+    img_all = torch.stack([s.img_uint8 for s in cached]).to(data_device)            # (N, V, out_dim) uint8
     seg_all = torch.stack([s.seg_uint8.view(-1) for s in cached]).to(data_device)   # (N, V) uint8
     if data_device.type == "cpu" and cfg.pin_cached_memory and torch.cuda.is_available():
         img_all, seg_all = img_all.pin_memory(), seg_all.pin_memory()
@@ -256,12 +255,13 @@ def run_training(
         num_hidden_layers=cfg.num_hidden_layers,
         in_dim=cfg.in_dim,
         out_dim=cfg.out_dim,
+        budget_values=cfg.budget_values,
     )
     grid_shape: Optional[Tuple[int, ...]] = None
     latent_target = latent_numel = cfg.latent_dim      # values of one subject's latent
     if cfg.latent_kind == "grid":
         grid_shape, latent_target, latent_numel = latent_grid_shape_for_budget(
-            spatial_shape, cfg.latent_dim, cfg.latent_compression_factor)
+            spatial_shape, cfg.latent_dim, cfg.latent_compression_factor, cfg.budget_values)
     decoder = NISFDecoder(
         latent_dim=cfg.latent_dim,
         hidden_dim=hidden_dim,
@@ -371,14 +371,15 @@ def run_training(
 
     print("==================================================================")
     print(f"NISF training | run {run_dir}")
+    num_values = num_voxels * cfg.out_dim
     print(f"Subjects {num_subjects} | volume {tuple(spatial_shape)} ({num_voxels:,} voxels)")
     print(f"Decoder width {hidden_dim} | budget {budget_params:,} params (target {target_params:,}, "
-          f"{num_voxels / budget_params:.2f}x) | not counted: {cfg.seg_head} seg head {seg_head_params:,}")
+          f"{num_values / budget_params:.2f}x) | not counted: {cfg.seg_head} seg head {seg_head_params:,}")
     if grid_shape is None:
         print(f"Latents: {num_subjects} vectors of {cfg.latent_dim}")
     else:
         print(f"Latents: {num_subjects} grids of {cfg.latent_dim} x {' x '.join(map(str, grid_shape))} = "
-              f"{latent_numel:,} values (target {latent_target:,}, {num_voxels / latent_numel:.2f} voxels per value)")
+              f"{latent_numel:,} values (target {latent_target:,}, {num_values / latent_numel:.2f} image values per value)")
     print(f"Epochs {start_epoch}..{cfg.max_epochs} | {steps_per_epoch} steps of "
           f"{cfg.subjects_per_step} x {M:,} voxels | W&B {cfg.wandb_mode}")
     print("==================================================================")
@@ -420,7 +421,7 @@ def run_training(
 
                 target_img = img_all[subj_data[:, None], vox].to(device, non_blocking=True)
                 target_seg = seg_all[subj_data[:, None], vox].to(device, non_blocking=True)
-                target_img = target_img.reshape(-1, 1).float() * (1.0 / 255.0)
+                target_img = target_img.reshape(-1, cfg.out_dim).float() * (1.0 / 255.0)
                 target_seg = target_seg.reshape(-1).long()
                 coords = coords_grid[vox.to(device).reshape(-1)].view(b, M, -1)
 
@@ -431,7 +432,8 @@ def run_training(
                 logits = logits.reshape(-1, cfg.num_classes)
 
                 l_recon = weighted_reconstruction_loss(recon, target_img, cfg.bg_recon_weight, cfg.bg_threshold)
-                l_seg = multiclass_focal_loss(logits, target_seg, gamma=cfg.focal_gamma)
+                l_seg = multiclass_focal_loss(logits, target_seg, gamma=cfg.focal_gamma,
+                                              ignore_index=cfg.ignore_index)
                 l_lat = cfg.latent_reg_weight * z.pow(2).mean()
                 l_dec = cfg.decoder_l2_weight * sum(p.pow(2).sum() for p in decoder.parameters())
                 loss = l_recon + cfg.seg_loss_weight * l_seg + l_lat + l_dec
@@ -445,13 +447,15 @@ def run_training(
                 with torch.no_grad():
                     mse = (recon.float().clamp(0.0, 1.0) - target_img).pow(2).mean()
                     sums += torch.stack([l_recon, l_seg, l_lat, l_dec, loss, mse]).detach().to(torch.float64)
-                    s_inter, s_card = dice_counts(logits.argmax(dim=-1), target_seg, cfg.num_classes)
+                    s_inter, s_card = dice_counts(logits.argmax(dim=-1), target_seg, cfg.num_classes,
+                                                  cfg.ignore_index)
                     inter += s_inter
                     card += s_card
                 opt_time += time.perf_counter() - t_step
 
             means = (sums / steps_per_epoch).tolist()
-            per_class, dice_all, dice_fg = dice_from_counts(inter.cpu().numpy(), card.cpu().numpy())
+            per_class, dice_all, dice_fg = dice_from_counts(inter.cpu().numpy(), card.cpu().numpy(),
+                                                             cfg.has_background)
             elapsed_opt_time += opt_time
             ckpt_name = f"train_epoch_{epoch:04d}.pth" if is_checkpoint_epoch(
                 epoch, cfg.checkpoint_epochs, cfg.max_epochs) else ""
@@ -517,7 +521,7 @@ if __name__ == '__main__':
     )
     parser.add_argument("--dataset_path", type=str, default="/vol/miltank/projects/L2R/OASIS_L2R",
                         help="OASIS_L2R folder with train/ val/ test/.")
-    parser.add_argument("--output_path", type=str, default="/vol/miltank/projects/L2R/projects/OASIS_NISF",
+    parser.add_argument("--output_path", type=str, default="/vol/miltank/projects/stol_gaussian_representations/results/OASIS/nisf",
                         help="Root of the NISF runs.")
     parser.add_argument("--compression_factor", type=float, default=None,
                         help="Voxels per decoder parameter (default 10; the segmentation head and the "
@@ -551,6 +555,7 @@ if __name__ == '__main__':
                         help="Training checkpoint to continue from (in its run folder; --output_path is ignored).")
     parser.add_argument("--run_name", type=str, default=None,
                         help="Run folder name instead of the start timestamp; ignored with --resume_from.")
+    bcss.add_dataset_arguments(parser)
     add_wandb_arguments(parser, default_project=DEFAULT_WANDB_PROJECT)
     args = parser.parse_args()
 
@@ -558,10 +563,12 @@ if __name__ == '__main__':
     print(f"Running NISF training on {device}...")
 
     overrides = {k: v for k, v in vars(args).items() if k in NISFTrainConfig.__dataclass_fields__ and v is not None}
+    train_cfg = NISFTrainConfig(**overrides)
+    bcss.configure(train_cfg, train_cfg.dataset, args.bcss_ignored_codes)
     run_training(
         Path(args.dataset_path),
         Path(args.output_path),
-        NISFTrainConfig(**overrides),
+        train_cfg,
         device,
         resume_from=Path(args.resume_from) if args.resume_from is not None else None,
         run_name=args.run_name,

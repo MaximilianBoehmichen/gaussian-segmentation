@@ -44,20 +44,18 @@ import yaml
 
 from nisf_common import (
     DEFAULT_WANDB_PROJECT,
-    CachedSubjectUint8,
     CoordinateGridCache,
     NISFDecoder,
     add_wandb_arguments,
     decoder_from_checkpoint,
     dice_counts,
     dice_from_counts,
-    discover_split_subjects,
     fit_latents,
     init_run,
     log_row,
     multiclass_focal_loss,
     geometric_steps,
-    preload_subjects_as_uint8,
+    load_subjects,
     select_checkpoints,
     separate_heads_dir,
 )
@@ -106,25 +104,19 @@ def head_file_name(fit_steps: int, head_loops: int) -> str:
     return f"head_tf{fit_steps:04d}_loop{head_loops:04d}.pth"
 
 
-def load_training_volumes(dataset_dir: Path, subject_ids: List[str], clip_percentile: float) -> List[CachedSubjectUint8]:
+def load_training_volumes(dataset_dir: Path, subject_ids: List[str], tcfg: Dict[str, Any]) -> List[Any]:
     """
     Loads the training subjects of a run, in the run's order.
 
     Args:
         dataset_dir (Path): OASIS_L2R folder.
         subject_ids (List[str]): The run's training subjects (its checkpoint's `train_subject_ids`).
-        clip_percentile (float): Intensity clipping percentile of the run.
+        tcfg (Dict[str, Any]): Training config of the run.
 
     Returns:
-        List[CachedSubjectUint8]: The subjects (CPU, uint8).
+        List[Any]: The subjects (CPU, uint8).
     """
-    by_name = {p.name: p for p in discover_split_subjects(dataset_dir / "train")}
-    missing = [s for s in subject_ids if s not in by_name]
-    if missing:
-        raise FileNotFoundError(f"{len(missing)} training subjects of the run are not in {dataset_dir / 'train'}: "
-                                f"{missing[:5]}")
-    cached = preload_subjects_as_uint8([by_name[s] for s in subject_ids], clip_percentile=clip_percentile,
-                                       pin_memory=False)
+    cached = load_subjects(dataset_dir, "train", tcfg, names=subject_ids)
     if [c.subject_id for c in cached] != list(subject_ids):
         raise ValueError("Loaded subjects differ from the run's training subjects")
     return cached
@@ -145,7 +137,7 @@ def fit_training_latents(
 
     Args:
         decoder (NISFDecoder): The frozen decoder.
-        img_all (torch.Tensor): Training images (N, N_voxels), uint8.
+        img_all (torch.Tensor): Training images (N, N_voxels, out_dim), uint8.
         coords_grid (torch.Tensor): Coordinate grid (N_voxels, 3) on `device`.
         cfg (NISFHeadsConfig): Stage settings.
         fit_cfg (Dict[str, Any]): The fitting settings (FIT_KEYS).
@@ -169,7 +161,7 @@ def fit_training_latents(
     for start in tqdm.tqdm(batches, desc="Fitting training latents"):
         end = min(start + cfg.fit_subjects_per_step, num_subjects)
         torch.manual_seed(cfg.seed + start)
-        img_b = img_all[start:end].to(device, non_blocking=True).unsqueeze(-1)    # (b, V, 1)
+        img_b = img_all[start:end].to(device, non_blocking=True)                  # (b, V, out_dim)
 
         def _keep(step: int, latents: torch.Tensor, l_recon: float, seconds: float) -> None:
             kept[step][start:end] = latents.float().cpu()
@@ -210,6 +202,8 @@ def train_head(
         device: torch.device,
         wandb_run: Any,
         fit_steps: int,
+        ignore_index: Optional[int] = None,
+        has_background: bool = True,
 ) -> Tuple[Dict[int, Dict[str, torch.Tensor]], List[Dict[str, Any]]]:
     """
     Trains a copy of `init_head` on the frozen decoder features of fixed latents.
@@ -225,6 +219,8 @@ def train_head(
         device (torch.device): Compute device.
         wandb_run (Any): W&B run of this head.
         fit_steps (int): T_f of the latents (for the log rows).
+        ignore_index (Optional[int]): Label excluded from the loss and the Dice.
+        has_background (bool): Whether class 0 is background (see bcss.dice_without_background).
 
     Returns:
         Tuple[Dict[int, Dict[str, torch.Tensor]], List[Dict[str, Any]]]: The head's weights (CPU) after the saved
@@ -260,7 +256,7 @@ def train_head(
                 features = decoder.features(coords, latents[s:s + 1].float())[0]
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 logits = head(features)
-            loss = multiclass_focal_loss(logits, target, gamma=cfg.focal_gamma)
+            loss = multiclass_focal_loss(logits, target, gamma=cfg.focal_gamma, ignore_index=ignore_index)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -268,12 +264,12 @@ def train_head(
 
             with torch.no_grad():
                 loss_sum += loss.detach().to(torch.float64)
-                s_inter, s_card = dice_counts(logits.argmax(dim=-1), target, num_classes)
+                s_inter, s_card = dice_counts(logits.argmax(dim=-1), target, num_classes, ignore_index)
                 inter += s_inter
                 card += s_card
 
         elapsed += time.perf_counter() - t_loop
-        per_class, dice_all, dice_fg = dice_from_counts(inter.cpu().numpy(), card.cpu().numpy())
+        per_class, dice_all, dice_fg = dice_from_counts(inter.cpu().numpy(), card.cpu().numpy(), has_background)
         row: Dict[str, Any] = {
             "fit_steps": fit_steps,
             "head_loop": loop,
@@ -323,9 +319,9 @@ def run_heads(
     }
     save_steps = geometric_steps(cfg.min_save_step, cfg.max_fit_steps, cfg.save_step_factor)
 
-    cached = load_training_volumes(dataset_dir, train_subject_ids, tcfg["clip_percentile"])
+    cached = load_training_volumes(dataset_dir, train_subject_ids, tcfg)
     data_device = device if cfg.data_on_gpu else torch.device("cpu")
-    img_all = torch.stack([s.img_uint8.view(-1) for s in cached]).to(data_device)
+    img_all = torch.stack([s.img_uint8 for s in cached]).to(data_device)
     seg_all = torch.stack([s.seg_uint8.view(-1) for s in cached]).to(data_device)
     del cached
     coords_grid = CoordinateGridCache(device).get_coords(spatial_shape)
@@ -403,7 +399,8 @@ def run_heads(
                     tags=("nisf",),
                 )
                 snapshots, rows = train_head(decoder, decoder.seg_out, kept[fit_steps].to(device), seg_all,
-                                             coords_grid, cfg, num_classes, device, wandb_run, fit_steps)
+                                             coords_grid, cfg, num_classes, device, wandb_run, fit_steps,
+                                             tcfg.get("ignore_index"), tcfg.get("has_background", True))
                 # the last pass is written last: its file marks this T_f as done for a rerun
                 for loop in sorted(snapshots):
                     torch.save({

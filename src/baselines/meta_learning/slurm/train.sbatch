@@ -12,6 +12,7 @@
 # then the Phase 2 plots. Settings and paths: slurm/common.sh. Submit from the repository root:
 #     RUN=full_v1 sbatch src/baselines/meta_learning/slurm/train.sbatch
 #     RUN=cf20_v1 CF=20 sbatch src/baselines/meta_learning/slurm/train.sbatch
+# BCSS: src/baselines/submit_bcss.sh
 # Training and validation together (validation starts once training succeeded):
 #     bash src/baselines/meta_learning/slurm/submit.sh full_v1
 #
@@ -30,7 +31,7 @@ STAGE1_ARGS="${STAGE1_ARGS:-}"; STAGE2A_ARGS="${STAGE2A_ARGS:-}"; STAGE2B_ARGS="
 CKPT_DIR="$RUN_DIR/phase1/checkpoints"
 FINAL_CKPT="$CKPT_DIR/stage1_loop_$(printf %04d "$STAGE1_LOOPS").pth"   # stage1.py: f"stage1_loop_{loop:04d}.pth"
 STAGE1_COMMON=(--dataset_path "$DATA_ROOT" --output_path "$OUT_ROOT" --compression_factor "$CF"
-               --max_dataset_loops "$STAGE1_LOOPS" --wandb_mode "$WB_MODE")
+               --max_dataset_loops "$STAGE1_LOOPS" --wandb_mode "$WB_MODE" "${DATASET_ARGS[@]}")
 
 if [ -f "$FINAL_CKPT" ]; then
     echo "Stage 1 already finished: $FINAL_CKPT"
@@ -38,6 +39,8 @@ elif [ -f "$RUN_DIR/phase1/stage1_latest.pth" ]; then
     # shellcheck disable=SC2086  # the extra arguments are split on purpose
     step stage1 "$ML/stage1.py" "${STAGE1_COMMON[@]}" --resume_from "$RUN_DIR/phase1/stage1_latest.pth" $STAGE1_ARGS
 else
+    # shellcheck disable=SC2086
+    [ "$DATASET" != bcss ] || step check_data "$ML/bcss.py" --dataset_path "$DATA_ROOT" --bcss_ignored_codes $IGNORED_CODES
     # shellcheck disable=SC2086
     step stage1 "$ML/stage1.py" "${STAGE1_COMMON[@]}" --run_name "$RUN" $STAGE1_ARGS
 fi

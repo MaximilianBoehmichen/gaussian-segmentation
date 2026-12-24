@@ -14,7 +14,8 @@ fit + PSNR / Dice) → `create_phase2_plots.py`, `create_phase3_plots.py`.
 - Inputs: `aligned_orig.nii.gz` (image) and `aligned_seg4.nii.gz` (labels)
 - Labels: 0 background, 1 cortex, 2 subcortical grey matter, 3 white matter, 4 CSF
   (`num_classes = 5`, same as the GNN). Background is about 80% of each volume.
-- Outputs: `/vol/miltank/projects/L2R/projects/OASIS_METASEG/cf_<compression>/<timestamp>/`
+- Outputs: `/vol/miltank/projects/stol_gaussian_representations/results/OASIS/metaseg/cf_<compression>/<timestamp>/`
+  (runs started before 2026-12-24: `/vol/miltank/projects/L2R/projects/OASIS_METASEG/`). BCSS: `../BCSS.md`
 
 ## Running on the cluster
 

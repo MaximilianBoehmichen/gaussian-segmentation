@@ -17,7 +17,7 @@
 #
 #   EVAL_ARGS   extra evaluate.py arguments, e.g. EVAL_ARGS="--epochs 512 2048" or EVAL_ARGS="--fit_decoder_lr 1e-5"
 
-OUT_ROOT="${OUT_ROOT:-/vol/miltank/projects/L2R/projects/OASIS_NISF}"
+MODEL_TYPE=nisf
 EXISTING_RUN_ONLY=1
 source "${SLURM_SUBMIT_DIR:-.}/src/baselines/meta_learning/slurm/common.sh" || exit 2
 NISF=src/baselines/nisf

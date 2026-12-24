@@ -18,6 +18,9 @@ Outputs, in <run>/eval_<split>/ (one folder per split, so a test run does not ov
     eval_config.yml
     eval_all_subject_evaluations.csv   one row per (checkpoint, subject, fitting step, head)
     eval_checkpoint_summary.csv        mean / std over subjects per (checkpoint, fitting step, head)
+    eval_stitched_summary.csv          BCSS only, the scores to report and to select on: logits of overlapping tiles
+                                       averaged per source image, one confusion matrix over the split
+                                       (bcss.StitchedScorer), per (checkpoint, fitting step, head)
 W&B (one run per invocation):
     <split>/*                      Dice FG, Dice all and PSNR per fitting step, against train_epoch
                                    (sep_dice_*: the separate head trained longest; every head is in the table)
@@ -37,7 +40,7 @@ import random
 import signal
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -51,14 +54,13 @@ from nisf_common import (
     CoordinateGridCache,
     add_wandb_arguments,
     decoder_from_checkpoint,
-    discover_split_subjects,
+    bcss,
     evaluate_full_volume,
     fit_latents,
     init_run,
     load_separate_heads,
-    middle_slice_grid,
     geometric_steps,
-    preload_subjects_as_uint8,
+    load_subjects,
     select_checkpoints,
 )
 
@@ -156,7 +158,7 @@ def evaluate_checkpoint(
         cfg: NISFEvalConfig,
         device: torch.device,
         wandb_run: Any,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Fits a latent code to every evaluation subject with one training checkpoint's decoder and evaluates
     the full volume at the evaluation steps, with the joint head and, where train_heads.py trained one for
@@ -172,7 +174,8 @@ def evaluate_checkpoint(
         wandb_run (Any): W&B run for the middle-slice images.
 
     Returns:
-        List[Dict[str, Any]]: One record per (subject, evaluation step).
+        Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]: One record per (subject, evaluation step, head), and for
+        BCSS one record per (evaluation step, head) with the scores stitched per source image (else empty).
     """
     # on the CPU: besides the decoder it holds the training latents and their Adam moments (~3.3 GB of grids)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -205,6 +208,9 @@ def evaluate_checkpoint(
     is_cuda = device.type == "cuda"
     split = cfg.eval_split
     records: List[Dict[str, Any]] = []
+    scorer: Optional[bcss.StitchedScorer] = None
+    if tcfg.get("dataset", "oasis") == "bcss":
+        scorer = bcss.StitchedScorer(cached, num_classes, device)
 
     for subj_idx, subj in enumerate(tqdm.tqdm(cached, desc=f"{ckpt_path.stem} {split} subjects")):
         torch.manual_seed(cfg.seed + subj_idx)
@@ -216,17 +222,27 @@ def evaluate_checkpoint(
         seg_u8 = subj.seg_uint8.to(device, non_blocking=True)     # (V,)
         log_images = wandb_run is not None and cfg.wandb_mode != "disabled" and subj_idx < cfg.wandb_image_subjects
         if log_images:
-            gt_img = subj.img_uint8.view(*subj.spatial_shape).numpy().astype(np.float32) * (1.0 / 255.0)
+            gt_img = bcss.as_image_array(subj.img_uint8, subj.spatial_shape).astype(np.float32) * (1.0 / 255.0)
             gt_seg = subj.seg_uint8.view(*subj.spatial_shape).numpy()
         if is_cuda:
             torch.cuda.reset_peak_memory_stats(device)
+        if scorer is not None:
+            scorer.start_tile(subj_idx)
 
         def _evaluate(step: int, latent: torch.Tensor, l_recon: float, fit_time: float) -> None:
             heads_now = sep_heads.get(step, {})
+            add_logits = None
+            if scorer is not None:
+                # head loops 0: the joint head
+                def add_logits(name: str, start: int, logits: torch.Tensor) -> None:
+                    scorer.add((step, int(name.removeprefix("loop")) if name else 0), start, logits)
+
             res = evaluate_full_volume(
                 decoder, latent, coords_grid, img_u8, seg_u8, subj.spatial_shape, num_classes,
                 amp_enabled, chunk_size=cfg.recon_chunk_size, return_volumes=log_images,
                 extra_seg_heads={f"loop{loops:04d}": h for loops, h in heads_now.items()} or None,
+                ignore_index=tcfg.get("ignore_index"), has_background=tcfg.get("has_background", True),
+                logits_callback=add_logits,
             )
             base: Dict[str, Any] = {
                 "eval_split": split,
@@ -260,11 +276,10 @@ def evaluate_checkpoint(
                                 **_dice(res["extra_heads"][f"loop{loops:04d}"])})
 
             if log_images:
-                rows_text = ("Rows: input, reconstruction, true labels over input, predicted labels over input. "
-                             "Columns: middle slice along axis 0, 1, 2.")
+                rows_text = bcss.grid_caption(gt_seg)
                 # (grid, caption) per name suffix: "" for the joint head, "_separate" for the separate head
                 grids = {"": (
-                    middle_slice_grid(gt_img, res["recon_vol"], gt_seg, res["pred_seg_vol"]),
+                    bcss.evaluation_grid(gt_img, res["recon_vol"], gt_seg, res["pred_seg_vol"]),
                     f"{subj.subject_id} | epoch {epoch} | fit step {step} | joint {seg_head_kind} head | "
                     f"PSNR {res['full_vol_psnr_db']:.2f} dB | Dice FG {res['full_vol_dice_fg']:.4f}. " + rows_text,
                 )}
@@ -272,7 +287,7 @@ def evaluate_checkpoint(
                     loops = max(heads_now)
                     sep = res["extra_heads"][f"loop{loops:04d}"]
                     grids["_separate"] = (
-                        middle_slice_grid(gt_img, res["recon_vol"], gt_seg, sep["pred_seg_vol"]),
+                        bcss.evaluation_grid(gt_img, res["recon_vol"], gt_seg, sep["pred_seg_vol"]),
                         f"{subj.subject_id} | epoch {epoch} | fit step {step} | separate {seg_head_kind} "
                         f"head (trained {loops} passes on {step}-step features) | "
                         f"Dice FG {sep['full_vol_dice_fg']:.4f}. " + rows_text,
@@ -302,8 +317,30 @@ def evaluate_checkpoint(
             callback=_evaluate,
             decoder_optimizer=decoder_opt,
         )
+        if scorer is not None:
+            scorer.finish_tile()
 
-    return records
+    stitched: List[Dict[str, Any]] = []
+    if scorer is not None:
+        for (step, loops), scores in sorted(scorer.scores().items()):
+            stitched.append({
+                "eval_split": split, "train_checkpoint": ckpt_path.stem, "train_epoch": epoch, "fit_steps": step,
+                "seg_head": seg_head_kind, "head": "separate" if loops else "joint", "head_loops": loops,
+                "num_tiles": len(cached), **bcss.stitched_columns(scores),
+            })
+    return records, stitched
+
+
+def log_stitched_metrics(wandb_run: Any, df_stitched: pd.DataFrame, epoch: int, split: str) -> None:
+    """Logs one checkpoint's stitched scores (BCSS) like `log_checkpoint_metrics` does the per-subject means."""
+    values: Dict[str, Any] = {"train_epoch": epoch}
+    rows = df_stitched[df_stitched["train_epoch"] == epoch]
+    for prefix, df in (("", rows[rows["head"] == "joint"]), ("sep_", longest_separate_heads(rows))):
+        for _, row in df.iterrows():
+            steps = int(row["fit_steps"])
+            values[f"{split}/{prefix}stitched_dice_tf{steps:04d}"] = float(row["stitched_mean_dice"])
+            values[f"{split}/{prefix}stitched_iou_tf{steps:04d}"] = float(row["stitched_mean_iou"])
+    wandb_run.log(values)
 
 
 def run_evaluation(
@@ -328,12 +365,8 @@ def run_evaluation(
     spatial_shape = tuple(first["spatial_shape"])
     del first
 
-    subjects = discover_split_subjects(dataset_dir / cfg.eval_split)
-    if not subjects:
-        raise FileNotFoundError(f"No subjects found in {dataset_dir / cfg.eval_split}")
-    if cfg.max_eval_subjects > 0:
-        subjects = subjects[:cfg.max_eval_subjects]
-    cached = preload_subjects_as_uint8(subjects, clip_percentile=tcfg["clip_percentile"], pin_memory=True)
+    cached = load_subjects(dataset_dir, cfg.eval_split, tcfg, max_subjects=cfg.max_eval_subjects, pin_memory=True,
+                           for_evaluation=True)
     if any(s.spatial_shape != spatial_shape for s in cached):
         raise ValueError(f"Evaluation volumes must have the training shape {spatial_shape}")
     coords_grid = CoordinateGridCache(device).get_coords(spatial_shape)
@@ -344,6 +377,7 @@ def run_evaluation(
         yaml.dump({**asdict(cfg), "checkpoints": [p.name for p in ckpt_paths]}, f, default_flow_style=False)
     subj_csv = out_dir / "eval_all_subject_evaluations.csv"
     summary_csv = out_dir / "eval_checkpoint_summary.csv"
+    stitched_csv = out_dir / "eval_stitched_summary.csv"
 
     records: List[Dict[str, Any]] = []
     done: set = set()
@@ -351,6 +385,9 @@ def run_evaluation(
         records = pd.read_csv(subj_csv).to_dict(orient="records")
         done = {r["train_checkpoint"] for r in records}
         print(f"Skipping checkpoints already evaluated: {sorted(done)}")
+    stitched: List[Dict[str, Any]] = []
+    if done and stitched_csv.exists():
+        stitched = [r for r in pd.read_csv(stitched_csv).to_dict(orient="records") if r["train_checkpoint"] in done]
 
     split = cfg.eval_split
     wandb_run = init_run(
@@ -367,6 +404,8 @@ def run_evaluation(
         df_done = build_summary(pd.DataFrame(records))
         for epoch in sorted(df_done["train_epoch"].unique()):
             log_checkpoint_metrics(wandb_run, df_done, int(epoch), split)
+            if stitched:
+                log_stitched_metrics(wandb_run, pd.DataFrame(stitched), int(epoch), split)
 
     print("==================================================================")
     print(f"NISF evaluation | {run_dir} | split '{split}' ({len(cached)} subjects) | "
@@ -386,7 +425,11 @@ def run_evaluation(
         for ckpt_path in ckpt_paths:
             if ckpt_path.stem in done:
                 continue
-            ckpt_records = evaluate_checkpoint(ckpt_path, run_dir, cached, coords_grid, cfg, device, wandb_run)
+            ckpt_records, ckpt_stitched = evaluate_checkpoint(ckpt_path, run_dir, cached, coords_grid, cfg, device,
+                                                              wandb_run)
+            if ckpt_stitched:                # before the per-subject CSV, which marks the checkpoint as done
+                stitched.extend(ckpt_stitched)
+                pd.DataFrame(stitched).to_csv(stitched_csv, index=False)
             records.extend(ckpt_records)   # only whole checkpoints are written, so skip_existing stays correct
 
             df = pd.DataFrame(records)
@@ -395,6 +438,8 @@ def run_evaluation(
             df_summary.to_csv(summary_csv, index=False)
             epoch = int(ckpt_records[0]["train_epoch"])
             log_checkpoint_metrics(wandb_run, df_summary, epoch, split)
+            if ckpt_stitched:
+                log_stitched_metrics(wandb_run, pd.DataFrame(ckpt_stitched), epoch, split)
 
             at_epoch = df_summary[(df_summary["train_epoch"] == epoch)
                                   & (df_summary["fit_steps"] == df_summary["fit_steps"].max())]
@@ -412,6 +457,9 @@ def run_evaluation(
     if records:
         wandb_run.log({f"{split}_tables/checkpoint_summary": wandb.Table(dataframe=build_summary(pd.DataFrame(records)))})
         print(f"Per-subject CSV: {subj_csv}\nSummary CSV    : {summary_csv}")
+    if stitched:
+        wandb_run.log({f"{split}_tables/stitched_summary": wandb.Table(dataframe=pd.DataFrame(stitched))})
+        print(f"Stitched CSV   : {stitched_csv}")
     wandb_run.finish(exit_code=1 if interrupted else 0)
 
 

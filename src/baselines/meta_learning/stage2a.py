@@ -19,6 +19,7 @@ import torch.nn.functional as F
 import tqdm
 import yaml
 
+import bcss
 from wandb_logging import DEFAULT_WANDB_PROJECT, add_wandb_arguments, init_run, log_row
 
 torch.set_float32_matmul_precision('high')
@@ -55,6 +56,9 @@ class Stage2AConfig:
     use_amp: bool = True                        # Use bfloat16 autocast
     save_fp16_theta: bool = True                # If True, stores per-subject theta_j^* in float16 to halve RAM and disk size
     skip_existing_checkpoints: bool = True      # Skip Stage 1 checkpoints that already have a completed Phase 2A run
+
+    dataset: str = "oasis"                      # Set from the run's Stage 1 config: "oasis" or "bcss"
+    bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
 
     # Weights & Biases (one W&B run per Stage 1 checkpoint)
     wandb_project: str = DEFAULT_WANDB_PROJECT
@@ -1108,15 +1112,20 @@ def run_stage2a_pipeline(
         raise FileNotFoundError(f"No 'stage1_loop_*.pth' checkpoints found in {phase1_ckpt_dir}")
 
     first_ckpt = torch.load(s1_ckpt_paths[0], map_location="cpu", weights_only=False)
-    train_subject_dirs = resolve_training_subject_dirs(dataset_dir, first_ckpt, phase1_dir)
-    if not train_subject_dirs:
-        raise FileNotFoundError(f"Could not resolve any training subjects in {dataset_dir / 'train'}")
+    if cfg.dataset == "bcss":
+        cached_train = bcss.load_split(dataset_dir, "train", cfg.bcss_ignored_codes,
+                                       names=first_ckpt["train_subject_ids"], with_masks=False,
+                                       pin_memory=cfg.pin_cached_memory)
+    else:
+        train_subject_dirs = resolve_training_subject_dirs(dataset_dir, first_ckpt, phase1_dir)
+        if not train_subject_dirs:
+            raise FileNotFoundError(f"Could not resolve any training subjects in {dataset_dir / 'train'}")
 
-    cached_train = preload_images_as_uint8(
-        train_subject_dirs,
-        clip_percentile=cfg.clip_percentile,
-        pin_memory=cfg.pin_cached_memory
-    )
+        cached_train = preload_images_as_uint8(
+            train_subject_dirs,
+            clip_percentile=cfg.clip_percentile,
+            pin_memory=cfg.pin_cached_memory
+        )
 
     phase2_root_dir = run_dir / "phase2"
     phase2_root_dir.mkdir(parents=True, exist_ok=True)
@@ -1283,6 +1292,7 @@ if __name__ == '__main__':
         if k in Stage2AConfig.__dataclass_fields__ and v is not None
     }
     stage2a_cfg = Stage2AConfig(**cfg_overrides)
+    bcss.configure(stage2a_cfg, *bcss.metaseg_run_dataset(run_dir_path))
 
     run_stage2a_pipeline(
         dataset_dir=dataset_path,

@@ -120,7 +120,9 @@ and W&B logging from `../meta_learning/wandb_logging.py`. Both INR baselines the
 ## Running on the cluster
 
 From the repository root on the cluster (the Conda env, data and W&B settings are in
-`../meta_learning/slurm/common.sh`; output root `/vol/miltank/projects/L2R/projects/OASIS_NISF`):
+`../meta_learning/slurm/common.sh`; output root
+`/vol/miltank/projects/stol_gaussian_representations/results/OASIS/nisf`; runs started before 2026-12-24 stay in
+`/vol/miltank/projects/L2R/projects/OASIS_NISF`; BCSS: `../BCSS.md`):
 
 ```bash
 bash src/baselines/nisf/slurm/submit.sh linear_head_v1          # paper version: training -> separate heads -> validation

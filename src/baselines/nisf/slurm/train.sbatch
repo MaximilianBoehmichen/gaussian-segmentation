@@ -9,7 +9,7 @@
 #SBATCH --output=src/baselines/nisf/slurm/logs/%x_%j.out
 #
 # NISF training (auto-decoder: shared decoder + one latent per training subject) in <OUT_ROOT>/cf_<CF>/<RUN>/train/.
-# Settings and paths: src/baselines/meta_learning/slurm/common.sh (OUT_ROOT defaults to OASIS_NISF here).
+# Settings and paths: src/baselines/meta_learning/slurm/common.sh (BCSS: src/baselines/submit_bcss.sh).
 # Submit from the repository root:
 #     RUN=full_v1 sbatch src/baselines/nisf/slurm/train.sbatch
 # Training and validation together (validation starts once training succeeded):
@@ -27,7 +27,7 @@
 #   MAX_EPOCHS   training epochs (default 2048; checkpoints at epochs 0, 32, 128, 512 and the last; 0 = untrained)
 #   TRAIN_ARGS   extra train.py arguments, e.g. TRAIN_ARGS="--latent_dim 256". Pass the same ones when resubmitting.
 
-OUT_ROOT="${OUT_ROOT:-/vol/miltank/projects/L2R/projects/OASIS_NISF}"
+MODEL_TYPE=nisf
 source "${SLURM_SUBMIT_DIR:-.}/src/baselines/meta_learning/slurm/common.sh" || exit 2
 NISF=src/baselines/nisf
 
@@ -38,7 +38,8 @@ TRAIN_ARGS="${TRAIN_ARGS:-}"
 FINAL_CKPT="$RUN_DIR/train/checkpoints/train_epoch_$(printf %04d "$MAX_EPOCHS").pth"   # train.py's name
 LATEST="$RUN_DIR/train/train_latest.pth"
 COMMON=(--dataset_path "$DATA_ROOT" --output_path "$OUT_ROOT" --compression_factor "$CF"
-        --max_epochs "$MAX_EPOCHS" --seg_head "$SEG_HEAD" --latent_kind "$LATENT" --wandb_mode "$WB_MODE")
+        --max_epochs "$MAX_EPOCHS" --seg_head "$SEG_HEAD" --latent_kind "$LATENT" --wandb_mode "$WB_MODE"
+        "${DATASET_ARGS[@]}")
 
 if [ -f "$FINAL_CKPT" ]; then
     echo "Training already finished: $FINAL_CKPT"
@@ -46,6 +47,8 @@ elif [ -f "$LATEST" ]; then
     # shellcheck disable=SC2086  # the extra arguments are split on purpose
     step train "$NISF/train.py" "${COMMON[@]}" --resume_from "$LATEST" $TRAIN_ARGS
 else
+    # shellcheck disable=SC2086
+    [ "$DATASET" != bcss ] || step check_data "$ML/bcss.py" --dataset_path "$DATA_ROOT" --bcss_ignored_codes $IGNORED_CODES
     # shellcheck disable=SC2086
     step train "$NISF/train.py" "${COMMON[@]}" --run_name "$RUN" $TRAIN_ARGS
 fi
