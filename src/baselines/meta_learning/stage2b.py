@@ -49,6 +49,7 @@ class Stage2BConfig:
     pin_cached_memory: bool = True              # Pin uint8 segmentation tensors in page-locked CPU RAM
     use_amp: bool = True                        # Use bfloat16 autocast
     skip_existing_checkpoints: bool = True      # Skip Stage 2A checkpoints whose Phase 2B outputs are already complete
+                                                # and continue unfinished ones from stage2b_latest.pth
 
     dataset: str = "oasis"                      # Set from the run's Stage 1 config: "oasis" or "bcss"
     bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
@@ -578,6 +579,44 @@ def flush_metrics_csv(csv_log_path: Path, metrics_history: List[Dict[str, Any]])
         pd.DataFrame(metrics_history).to_csv(csv_log_path, index=False)
 
 
+def load_head_state(
+    path: Path,
+    settings: Dict[str, Any],
+    ckpt_dir: Path,
+    checkpoint_loops: List[int],
+    max_head_loops: int
+) -> Optional[Dict[str, Any]]:
+    """
+    Loads the state after the last finished head loop if this run can continue from it.
+
+    Args:
+        path (Path): `<s2b_run_dir>/stage2b_latest.pth`.
+        settings (Dict[str, Any]): Everything the head training depends on.
+        ckpt_dir (Path): Folder of the `stage2b_loop_XXXX.pth` files.
+        checkpoint_loops (List[int]): Loops this run has to save.
+        max_head_loops (int): Loops this run has to train.
+
+    Returns:
+        Optional[Dict[str, Any]]: The state, or None (then the head is trained from phi^{T_o}).
+    """
+    if not path.exists():
+        return None
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:
+        print(f"{path} is not readable ({e}): training the head from the start")
+        return None
+    if state["settings"] != settings:
+        print(f"{path} was trained with other settings: training the head from the start")
+        return None
+    loop = int(state["head_loop"])
+    if loop >= max_head_loops or any(
+        not (ckpt_dir / f"stage2b_loop_{l_idx:04d}.pth").exists() for l_idx in checkpoint_loops if l_idx <= loop
+    ):
+        return None
+    return state
+
+
 def process_single_stage2a_checkpoint(
     s2a_ckpt_path: Path,
     s2a_out_dir: Path,
@@ -697,7 +736,40 @@ def process_single_stage2a_checkpoint(
     cumulative_s2b_time = 0.0
     total_head_steps = 0
 
-    for loop_idx in range(1, cfg.max_head_loops + 1):
+    # Continue after the last finished loop (head, AdamW and random state) if the settings are the same
+    latest_path = s2b_run_dir / "stage2b_latest.pth"
+    state_settings: Dict[str, Any] = {
+        "stage1_outer_steps": s1_outer_steps,
+        "stage1_opt_time_sec": s1_opt_time,          # these times differ if an earlier stage was run again
+        "stage2a_fit_steps": s2a_fit_steps,
+        "stage2a_opt_time_sec": s2a_opt_time,
+        "train_subject_ids": active_subject_ids,
+        "bcss_ignored_codes": cfg.bcss_ignored_codes,
+        **{k: getattr(cfg, k) for k in ("sample_prop", "head_lr", "head_weight_decay", "focal_gamma", "num_classes")},
+    }
+    first_loop = 1
+    state = None
+    if cfg.skip_existing_checkpoints and not cfg.enable_visualization:
+        state = load_head_state(latest_path, state_settings, s2b_ckpt_dir, checkpoint_loops, cfg.max_head_loops)
+    if state is not None:
+        with torch.no_grad():
+            for p, saved in zip(phi_params, state["phi"]):
+                p.copy_(saved.to(device))
+        head_optimizer.load_state_dict(state["optimizer"])
+        random.setstate(state["python_rng_state"])
+        if is_cuda:
+            torch.cuda.set_rng_state(state["rng_state"], device)
+        else:
+            torch.set_rng_state(state["rng_state"])
+        metrics_history = state["metrics_history"]
+        summary_ckpt_rows = state["summary_ckpt_rows"]
+        cumulative_s2b_time = float(state["cumulative_s2b_time"])
+        total_head_steps = int(state["total_head_steps"])
+        first_loop = int(state["head_loop"]) + 1
+        del state
+        print(f"Continuing the head training at loop {first_loop}/{cfg.max_head_loops} from {latest_path}")
+
+    for loop_idx in range(first_loop, cfg.max_head_loops + 1):
         t_loop_start = time.perf_counter()
         subj_order = list(active_subject_ids)
         random.shuffle(subj_order)
@@ -934,6 +1006,23 @@ def process_single_stage2a_checkpoint(
                 f"Focal: {mean_focal:.4f} | Batch Dice (All/FG): {mean_b_dice_all:.4f}/{mean_b_dice_fg:.4f} | "
                 f"Opt Time: {cumulative_s2b_time:.1f}s | VRAM (Fwd/Bwd): {loop_fwd_vram_mb:.0f}/{loop_bwd_vram_mb:.0f} MB"
             )
+
+        # After the numbered checkpoint, so the state never claims a loop whose checkpoint is missing. Written to a
+        # temporary file first, so an interruption never leaves a damaged one.
+        tmp_path = latest_path.with_name(latest_path.name + ".tmp")
+        torch.save({
+            "settings": state_settings,
+            "head_loop": loop_idx,
+            "phi": [p.detach().cpu().clone() for p in phi_params],
+            "optimizer": head_optimizer.state_dict(),
+            "python_rng_state": random.getstate(),
+            "rng_state": torch.cuda.get_rng_state(device) if is_cuda else torch.get_rng_state(),
+            "metrics_history": metrics_history,
+            "summary_ckpt_rows": summary_ckpt_rows,
+            "cumulative_s2b_time": cumulative_s2b_time,
+            "total_head_steps": total_head_steps,
+        }, tmp_path)
+        tmp_path.replace(latest_path)
 
     wandb_run.finish()
 

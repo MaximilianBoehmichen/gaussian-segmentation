@@ -56,6 +56,9 @@ class Stage2AConfig:
     use_amp: bool = True                        # Use bfloat16 autocast
     save_fp16_theta: bool = True                # If True, stores per-subject theta_j^* in float16 to halve RAM and disk size
     skip_existing_checkpoints: bool = True      # Skip Stage 1 checkpoints that already have a completed Phase 2A run
+                                                # and continue unfinished ones from their saved fits
+    save_fit_states: bool = True                # Save each subject's fit with its optimizer state (~8 MB + snapshots),
+                                                # to continue after an interruption or to a larger max_fit_steps
 
     dataset: str = "oasis"                      # Set from the run's Stage 1 config: "oasis" or "bcss"
     bcss_ignored_codes: Optional[List[int]] = None  # BCSS: nonzero mask codes ignored like code 0
@@ -589,6 +592,68 @@ class CoordinateGridCache:
         return self._cache[spatial_shape]
 
 
+FIT_CURVES = ("weighted_losses", "unweighted_mses", "reg_losses", "step_times", "fwd_vrams", "bwd_vrams")
+
+
+def save_state_atomically(state: Dict[str, Any], path: Path) -> None:
+    """Writes `state` to a temporary file first, so an interruption never leaves a damaged file at `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp_path)
+    tmp_path.replace(path)
+
+
+def get_rng_state(device: torch.device) -> torch.Tensor:
+    """State of the generator that draws the voxel batches."""
+    return torch.cuda.get_rng_state(device) if device.type == 'cuda' else torch.get_rng_state()
+
+
+def set_rng_state(state: torch.Tensor, device: torch.device) -> None:
+    """Counterpart of `get_rng_state`."""
+    if device.type == 'cuda':
+        torch.cuda.set_rng_state(state, device)
+    else:
+        torch.set_rng_state(state)
+
+
+def load_fit_state(
+    path: Path,
+    settings: Dict[str, Any],
+    checkpoint_steps: List[int],
+    max_fit_steps: int
+) -> Optional[Dict[str, Any]]:
+    """
+    Loads a subject's saved fit if this run can continue from it.
+
+    Args:
+        path (Path): `<phase2>/<s1_stem>/fit_states/<subject_id>.pth`.
+        settings (Dict[str, Any]): Everything the fit depends on, see `process_single_stage1_checkpoint`.
+        checkpoint_steps (List[int]): Steps this run has to save.
+        max_fit_steps (int): Steps this run has to fit.
+
+    Returns:
+        Optional[Dict[str, Any]]: The state, or None if there is none, it was fitted with other settings, or it lacks
+        one of the steps to save. The subject is then fitted from theta^*.
+    """
+    if not path.exists():
+        return None
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:
+        tqdm.tqdm.write(f"   [Fit state] {path.name} is not readable ({e}): fitting from step 0")
+        return None
+    if state["settings"] != settings:
+        tqdm.tqdm.write(f"   [Fit state] {path.name} was fitted with other settings: fitting from step 0")
+        return None
+    needed = [s for s in checkpoint_steps if s <= state["step"]]
+    if any(s not in state["snapshots"] for s in needed):
+        tqdm.tqdm.write(f"   [Fit state] {path.name} lacks some of the steps {needed}: fitting from step 0")
+        return None
+    if state["step"] > max_fit_steps and max_fit_steps not in state["snapshots"]:
+        return None
+    return state
+
+
 def fit_single_subject_trajectory(
     model: MetaSegINR,
     theta_params: List[nn.Parameter],
@@ -601,7 +666,9 @@ def fit_single_subject_trajectory(
     s2a_ckpt_dir: Path,
     should_visualize_subj: bool,
     cfg: Stage2AConfig,
-    amp_enabled: bool
+    amp_enabled: bool,
+    state_path: Optional[Path] = None,
+    state_settings: Optional[Dict[str, Any]] = None
 ) -> Tuple[
     Dict[int, Dict[str, Dict[str, torch.Tensor]]],
     Dict[int, float],
@@ -631,6 +698,9 @@ def fit_single_subject_trajectory(
         should_visualize_subj (bool): Whether to export PNG/NIfTI files for this subject.
         cfg (Stage2AConfig): Phase 2A configuration parameters.
         amp_enabled (bool): Whether bfloat16 autocast is active.
+        state_path (Optional[Path]): File of the subject's fit. With `cfg.skip_existing_checkpoints` the fit continues
+            from it (weights, Adam and random state); with `cfg.save_fit_states` it is written once the fit is done.
+        state_settings (Optional[Dict[str, Any]]): Settings the saved fit must share.
 
     Returns:
         Tuple containing:
@@ -665,7 +735,24 @@ def fit_single_subject_trajectory(
     step_snapshots: Dict[int, Dict[str, Dict[str, torch.Tensor]]] = {}
     step_full_psnrs: Dict[int, float] = {}
 
-    for step_idx in range(1, T + 1):
+    first_step = 1
+    state: Optional[Dict[str, Any]] = None
+    if state_path is not None and cfg.skip_existing_checkpoints and not should_visualize_subj:
+        state = load_fit_state(state_path, state_settings or {}, checkpoint_steps, T)
+    if state is not None:
+        kept = min(int(state["step"]), T)
+        for name, curve in zip(FIT_CURVES, (weighted_losses, unweighted_mses, reg_losses, step_times, fwd_vrams,
+                                            bwd_vrams)):
+            curve[:kept] = state["curves"][name][:kept]
+        step_snapshots = {s: state["snapshots"][s] for s in checkpoint_steps if s <= kept}
+        step_full_psnrs = {s: state["full_psnrs"][s] for s in checkpoint_steps if s <= kept}
+        with torch.no_grad():
+            torch._foreach_copy_([p.data for p in theta_params], [t.to(device) for t in state["theta"]])
+        optimizer.load_state_dict(state["optimizer"])
+        set_rng_state(state["rng_state"], device)
+        first_step = int(state["step"]) + 1
+
+    for step_idx in range(first_step, T + 1):
         t_step_start = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
 
@@ -739,6 +826,20 @@ def fit_single_subject_trajectory(
             else:
                 batch_psnr = 10.0 * math.log10(1.0 / unwe_mse) if unwe_mse > 0.0 else 100.0
                 step_full_psnrs[step_idx] = batch_psnr
+
+    if state_path is not None and cfg.save_fit_states and first_step <= T:
+        curves = (weighted_losses, unweighted_mses, reg_losses, step_times, fwd_vrams, bwd_vrams)
+        # snapshots of a continued fit that this run does not ask for are kept
+        save_state_atomically({
+            "settings": state_settings or {},
+            "step": T,
+            "theta": [p.detach().cpu().clone() for p in theta_params],      # full precision
+            "optimizer": optimizer.state_dict(),
+            "rng_state": get_rng_state(device),
+            "curves": dict(zip(FIT_CURVES, curves)),
+            "snapshots": {**(state["snapshots"] if state is not None else {}), **step_snapshots},
+            "full_psnrs": {**(state["full_psnrs"] if state is not None else {}), **step_full_psnrs},
+        }, state_path)
 
     return (
         step_snapshots,
@@ -822,6 +923,24 @@ def process_single_stage1_checkpoint(
     num_subjects = len(cached_train)
     T = cfg.max_fit_steps
 
+    # What a subject's fit depends on: a saved fit is only continued if all of it is the same
+    state_settings: Dict[str, Any] = {
+        "stage1_checkpoint": s1_stem,
+        "stage1_outer_steps": int(s1_ckpt_data.get("outer_steps", 0)),
+        "stage1_opt_time_sec": float(s1_ckpt_data.get("elapsed_optimization_time_sec", 0.0)),   # differs if retrained
+        "hidden_dim": int(model_cfg["hidden_dim"]),
+        "spatial_shape": tuple(int(s) for s in spatial_shape),
+        **{k: getattr(cfg, k) for k in (
+            "sample_prop", "fit_lr", "l2_reg_weight", "bound_excess_weight", "max_weight_bound_mult",
+            "hard_clamp_siren_weights", "bg_recon_weight", "bg_threshold", "clip_percentile", "save_fp16_theta",
+            "eval_full_psnr_at_ckpts",
+        )},
+    }
+    fit_state_dir = s2a_out_dir / "fit_states"
+    num_saved = sum((fit_state_dir / f"{s.subject_id}.pth").exists() for s in cached_train)
+    if num_saved and cfg.skip_existing_checkpoints:
+        print(f"Found saved fits of {num_saved}/{num_subjects} subjects in {fit_state_dir}")
+
     all_weighted_losses = np.zeros((num_subjects, T), dtype=np.float64)
     all_unweighted_mses = np.zeros((num_subjects, T), dtype=np.float64)
     all_reg_losses = np.zeros((num_subjects, T), dtype=np.float64)
@@ -887,7 +1006,9 @@ def process_single_stage1_checkpoint(
             s2a_ckpt_dir=s2a_ckpt_dir,
             should_visualize_subj=should_vis,
             cfg=cfg,
-            amp_enabled=amp_enabled
+            amp_enabled=amp_enabled,
+            state_path=fit_state_dir / f"{subj.subject_id}.pth",
+            state_settings=state_settings
         )
 
         all_weighted_losses[subj_idx] = w_losses
@@ -1172,7 +1293,8 @@ def run_stage2a_pipeline(
                 device=device
             )
     except KeyboardInterrupt:
-        print("\nPhase 2A interrupted by user/signal. Completed Stage 1 checkpoint folders are safely saved.")
+        print("\nPhase 2A interrupted by user/signal. Completed Stage 1 checkpoint folders and the finished subjects "
+              "of the current one are saved: rerun to continue.")
 
 
 if __name__ == '__main__':
@@ -1269,7 +1391,14 @@ if __name__ == '__main__':
         "--skip_existing_checkpoints",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Skip Stage 1 checkpoints whose Phase 2A outputs are already complete."
+        help="Skip Stage 1 checkpoints whose Phase 2A outputs are already complete, and continue the others from "
+             "their saved fits (default on)."
+    )
+    parser.add_argument(
+        "--save_fit_states",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Save every subject's fit with its optimizer state, to continue it later (default on)."
     )
 
     add_wandb_arguments(parser)

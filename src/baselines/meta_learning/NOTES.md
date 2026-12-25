@@ -101,9 +101,12 @@ and run `wandb sync` later.
 
 - `pandas` and `PyYAML` are used here but are not listed in `pyproject.toml`.
 - `stage2a.py` keeps every subject's fitted weights in memory until all subjects are done, and only
-  then writes them.
+  then writes the `stage2a_step_XXXX.pth` files.
   - With the defaults (6 saved steps, float16, ~1.4 MB per subject and step), that's about 3.3 GB
     of RAM per Stage 1 checkpoint with ~394 subjects.
-  - If the job dies before the end, that checkpoint's Stage 2A work is lost.
+  - Each finished subject is also saved in `phase2/<stage 1 checkpoint>/fit_states/` with its Adam and
+    random state (~17 MB with the defaults, ~6.5 GB per Stage 1 checkpoint). A rerun continues from
+    there, also to a larger `--max_fit_steps`. Runs from before 2026-12-26 have no such files.
+  - `stage2b.py` does the same after every head loop (`stage2b_latest.pth`).
 - `phase3.py` writes to `<run>/phase3/` for every split, so a run with `--eval_split test`
   overwrites the validation CSVs (copy them first).
