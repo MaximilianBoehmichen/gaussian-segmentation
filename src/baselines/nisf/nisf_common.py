@@ -596,7 +596,7 @@ def evaluate_full_volume(
             out["pred_seg_vol"] = torch.cat(seg_chunks[k]).view(*spatial_shape).numpy().astype(np.uint8)
         return out
 
-    mse = float(sq_err_sum.item()) / float(num_voxels)
+    mse = float(sq_err_sum.item()) / float(img_u8.numel())   # per value: RGB has 3 per pixel
     result: Dict[str, Any] = {"full_vol_mse": mse, "full_vol_psnr_db": psnr_from_mse(mse), **_head_result("")}
     result["extra_heads"] = {k: _head_result(k) for k in heads if k != ""}
     if return_volumes:

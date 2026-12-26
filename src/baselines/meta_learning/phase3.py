@@ -645,7 +645,7 @@ def evaluate_full_volume_across_heads(
                 seg_chunks.append(pred_cls.cpu())
 
     model.train()
-    full_mse = sq_err_sum / float(num_voxels)
+    full_mse = sq_err_sum / float(img_u8_gpu.numel())   # per value: RGB has 3 per pixel
     full_psnr_db = 10.0 * math.log10(1.0 / full_mse) if full_mse > 0.0 else 100.0
 
     eps = 1e-6

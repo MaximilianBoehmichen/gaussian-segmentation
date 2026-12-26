@@ -379,7 +379,7 @@ def reconstruct_full_volume_and_psnr(
             vol_chunks.append(pred_clamped.squeeze(-1).cpu())
 
     model.train()
-    full_mse = sq_err_sum / float(num_voxels)
+    full_mse = sq_err_sum / float(img_u8_gpu.numel())   # per value: RGB has 3 per pixel
     full_psnr_db = 10.0 * math.log10(1.0 / full_mse) if full_mse > 0.0 else 100.0
 
     recon_vol_np: Optional[np.ndarray] = None
